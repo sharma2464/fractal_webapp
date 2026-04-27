@@ -1,0 +1,413 @@
+// ─── WGSL Shaders ─────────────────────────────────────────────────────────────
+
+// ------------------------------------------------------------
+// 1. Simulation compute shader
+//    Entry points: init_sim, step_sim
+// ------------------------------------------------------------
+const SIMULATE_WGSL = /* wgsl */`
+struct SimParams {
+  dt         : f32,
+  steps      : u32,
+  sim_w      : u32,
+  sim_h      : u32,
+  th1_center : f32,
+  th2_center : f32,
+  th1_range  : f32,
+  th2_range  : f32,
+  time_offset_range : f32,
+  z_axis     : u32,
+  z_value    : f32,
+  _pad       : u32,
+}
+
+@group(0) @binding(0) var<storage, read_write> states : array<vec4f>;
+@group(0) @binding(1) var<uniform>             params : SimParams;
+
+// Double pendulum derivatives (M=L=1, g=9.8)
+fn deriv(s : vec4f) -> vec4f {
+  let d   = s.x - s.y;
+  let cd  = cos(d);
+  let sd  = sin(d);
+  let den = 16.0 - 9.0 * cd * cd;
+  let c   = 6.0 / den;
+  let w1  = c * (2.0*s.z - 3.0*cd*s.w);
+  let w2  = c * (8.0*s.w - 3.0*cd*s.z);
+  let eb  = w1 * w2 * sd;
+  return vec4f(
+    w1,
+    w2,
+    -0.5 * (3.0 * 9.8 * sin(s.x) + eb),
+    -0.5 * (      9.8 * sin(s.y) - eb)
+  );
+}
+
+fn rk4(s : vec4f, dt : f32) -> vec4f {
+  let k1 = deriv(s);
+  let k2 = deriv(s + 0.5*dt*k1);
+  let k3 = deriv(s + 0.5*dt*k2);
+  let k4 = deriv(s + dt*k3);
+  return s + (dt / 6.0) * (k1 + 2.0*k2 + 2.0*k3 + k4);
+}
+
+@compute @workgroup_size(16, 16)
+fn step_sim(@builtin(global_invocation_id) gid : vec3u) {
+  if gid.x >= params.sim_w || gid.y >= params.sim_h { return; }
+  let idx = gid.y * params.sim_w + gid.x;
+  var s = states[idx];
+  for (var i = 0u; i < params.steps; i++) {
+    s = rk4(s, params.dt);
+  }
+  states[idx] = s;
+}
+
+@compute @workgroup_size(16, 16)
+fn init_sim(@builtin(global_invocation_id) gid : vec3u) {
+  if gid.x >= params.sim_w || gid.y >= params.sim_h { return; }
+  let fx = f32(gid.x) / f32(params.sim_w - 1u);
+  let fy = f32(gid.y) / f32(params.sim_h - 1u);
+  var s = vec4f(
+    params.th1_center + (fx - 0.5) * params.th1_range,
+    params.th2_center + (fy - 0.5) * params.th2_range,
+    0.0,
+    0.0
+  );
+  switch params.z_axis {
+    case 1u: { s.z = params.z_value; }
+    case 2u: { s.w = params.z_value; }
+    case 3u: { s.x += params.z_value; }
+    default: {}
+  }
+
+  let offset_steps = min(u32(max(0.0, floor((fx * params.time_offset_range) / params.dt + 0.5))), 1000u);
+  for (var i = 0u; i < offset_steps; i++) {
+    s = rk4(s, params.dt);
+  }
+  states[gid.y * params.sim_w + gid.x] = s;
+}
+`;
+
+// ------------------------------------------------------------
+// 2. Encode compute shader
+//    Entry points: encode_display (→ 2D tex), encode_volume (→ 3D slice)
+// ------------------------------------------------------------
+const ENCODE_WGSL = /* wgsl */`
+struct EncParams {
+  vol_w   : u32,
+  vol_h   : u32,
+  z_slice : u32,
+  sim_w   : u32,
+  sim_h   : u32,
+  _p0     : u32,
+  _p1     : u32,
+  _p2     : u32,
+  p_range : f32,
+  _f0     : f32,
+  _f1     : f32,
+  _f2     : f32,
+}
+
+@group(0) @binding(0) var<storage, read>  states  : array<vec4f>;
+@group(0) @binding(1) var                 disp    : texture_storage_2d<rgba16float, write>;
+@group(0) @binding(2) var                 vol     : texture_storage_3d<rgba16float, write>;
+@group(0) @binding(3) var<uniform>        params  : EncParams;
+
+// Wrap angle to [-PI, PI] then normalise to [0, 1]
+fn norm_angle(a : f32) -> f32 {
+  let PI2 = 6.28318530718;
+  let PI  = 3.14159265359;
+  var v   = a - PI2 * floor((a + PI) / PI2);
+  return v / PI2 + 0.5;
+}
+
+fn norm_momentum(p : f32) -> f32 {
+  return clamp(p / params.p_range * 0.5 + 0.5, 0.0, 1.0);
+}
+
+fn encode_state(s : vec4f) -> vec4f {
+  return vec4f(
+    norm_angle(s.x),
+    norm_angle(s.y),
+    norm_momentum(s.z),
+    norm_momentum(s.w)
+  );
+}
+
+fn sim_at_vol(vx : u32, vy : u32) -> vec4f {
+  let sx = u32(f32(vx) / f32(params.vol_w) * f32(params.sim_w));
+  let sy = u32(f32(vy) / f32(params.vol_h) * f32(params.sim_h));
+  return states[sy * params.sim_w + sx];
+}
+
+@compute @workgroup_size(16, 16)
+fn encode_display(@builtin(global_invocation_id) gid : vec3u) {
+  let dim = textureDimensions(disp);
+  if gid.x >= dim.x || gid.y >= dim.y { return; }
+  let sx = u32(f32(gid.x) / f32(dim.x) * f32(params.sim_w));
+  let sy = u32(f32(gid.y) / f32(dim.y) * f32(params.sim_h));
+  let s = states[sy * params.sim_w + sx];
+  textureStore(disp, vec2u(gid.x, gid.y), encode_state(s));
+}
+
+@compute @workgroup_size(16, 16)
+fn encode_volume(@builtin(global_invocation_id) gid : vec3u) {
+  if gid.x >= params.vol_w || gid.y >= params.vol_h { return; }
+  let s = sim_at_vol(gid.x, gid.y);
+  textureStore(vol, vec3u(gid.x, gid.y, params.z_slice), encode_state(s));
+}
+`;
+
+// ------------------------------------------------------------
+// 3. Render shaders
+//    2D mode: blit display texture
+//    3D mode: ray march through volume
+// ------------------------------------------------------------
+const RENDER_2D_WGSL = /* wgsl */`
+struct RenderParams {
+  channel    : u32,
+  brightness : f32,
+  hue_offset : f32,
+  hue_freq   : f32,
+  formula_mode : u32,
+  _p0          : u32,
+  _p1          : u32,
+  _p2          : u32,
+}
+
+@group(0) @binding(0) var disp_tex : texture_2d<f32>;
+@group(0) @binding(1) var disp_smp : sampler;
+@group(0) @binding(2) var<uniform> rp : RenderParams;
+
+struct VSOut {
+  @builtin(position) pos : vec4f,
+  @location(0)       uv  : vec2f,
+}
+
+fn hue2rgb(h : f32) -> vec3f {
+  let r = abs(h * 6.0 - 3.0) - 1.0;
+  let g = 2.0 - abs(h * 6.0 - 2.0);
+  let b = 2.0 - abs(h * 6.0 - 4.0);
+  return saturate(vec3f(r, g, b));
+}
+
+fn source_value(s : vec4f) -> f32 {
+  switch rp.channel {
+    case 0u  : { return s.r; }
+    case 1u  : { return s.g; }
+    case 2u  : { return s.b; }
+    default  : { return s.a; }
+  }
+}
+
+fn formula_value(s : vec4f, uv : vec2f) -> f32 {
+  switch rp.formula_mode {
+    case 1u: {
+      return abs(s.r - s.g);
+    }
+    case 2u: {
+      return clamp(length(s.ba - vec2f(0.5)) * 1.41421356, 0.0, 1.0);
+    }
+    case 3u: {
+      let phase = (s.r - s.g + uv.x - uv.y) * 18.8495559 + (s.b - s.a) * 6.2831853;
+      return 0.5 + 0.5 * sin(phase);
+    }
+    default: {
+      return source_value(s);
+    }
+  }
+}
+
+@vertex
+fn vs_main(@builtin(vertex_index) vi : u32) -> VSOut {
+  var corners = array<vec2f, 4>(vec2f(-1,-1), vec2f(1,-1), vec2f(-1,1), vec2f(1,1));
+  var idx     = array<u32,  6>(0u,1u,2u, 2u,1u,3u);
+  let c = corners[idx[vi]];
+  return VSOut(vec4f(c, 0.0, 1.0), c * 0.5 + 0.5);
+}
+
+@fragment
+fn fs_main(in : VSOut) -> @location(0) vec4f {
+  let uv = vec2f(in.uv.x, 1.0 - in.uv.y);
+  let s  = textureSampleLevel(disp_tex, disp_smp, uv, 0.0);
+  let val = formula_value(s, uv);
+  let hue = fract(val * rp.hue_freq + rp.hue_offset);
+  return vec4f(hue2rgb(hue) * rp.brightness, 1.0);
+}
+`;
+
+const RENDER_3D_WGSL = /* wgsl */`
+struct Camera {
+  inv_vp   : mat4x4<f32>,
+  position : vec3f,
+  _pad     : f32,
+}
+
+struct RenderParams {
+  cut_x      : f32,
+  cut_y      : f32,
+  cut_z      : f32,
+  ring_offset: f32,   // current_z / VOL_D, for ring-buffer Z remapping
+  density    : f32,
+  brightness : f32,
+  channel    : u32,   // 0=theta1 1=theta2 2=p1 3=p2
+  z_mode     : u32,   // 0=time ring buffer, 1=baked parameter sweep
+  opacity_power : f32,
+  opacity_scale : f32,
+  hue_offset    : f32,
+  hue_freq      : f32,
+  formula_mode  : u32,
+  _pad0         : u32,
+  _pad1         : u32,
+  _pad2         : u32,
+}
+
+@group(0) @binding(0) var<uniform> cam     : Camera;
+@group(0) @binding(1) var<uniform> rp      : RenderParams;
+@group(0) @binding(2) var          vol_tex : texture_3d<f32>;
+@group(0) @binding(3) var          vol_smp : sampler;
+
+struct VSOut {
+  @builtin(position) pos : vec4f,
+  @location(0)       ndc : vec2f,
+}
+
+@vertex
+fn vs_main(@builtin(vertex_index) vi : u32) -> VSOut {
+  var corners = array<vec2f, 4>(vec2f(-1,-1), vec2f(1,-1), vec2f(-1,1), vec2f(1,1));
+  var idx     = array<u32,  6>(0u,1u,2u, 2u,1u,3u);
+  let c = corners[idx[vi]];
+  return VSOut(vec4f(c, 0.0, 1.0), c);
+}
+
+fn hue2rgb(h : f32) -> vec3f {
+  let r = abs(h * 6.0 - 3.0) - 1.0;
+  let g = 2.0 - abs(h * 6.0 - 2.0);
+  let b = 2.0 - abs(h * 6.0 - 4.0);
+  return saturate(vec3f(r, g, b));
+}
+
+// AABB intersection for unit cube centered at origin
+fn ray_aabb(ro : vec3f, rd : vec3f) -> vec2f {
+  let inv  = 1.0 / rd;
+  let t0   = (-0.5 - ro) * inv;
+  let t1   = ( 0.5 - ro) * inv;
+  let tmin = max(max(min(t0.x, t1.x), min(t0.y, t1.y)), min(t0.z, t1.z));
+  let tmax = min(min(max(t0.x, t1.x), max(t0.y, t1.y)), max(t0.z, t1.z));
+  return vec2f(tmin, tmax);
+}
+
+fn inside_cut_box(uvw : vec3f) -> bool {
+  return all(uvw >= vec3f(0.0)) &&
+         uvw.x <= rp.cut_x &&
+         uvw.y <= rp.cut_y &&
+         uvw.z <= rp.cut_z;
+}
+
+fn cut_plane_hit_glow(ro_uvw : vec3f, rd_uvw : vec3f, axis : u32, cut : f32, t_start : f32, t_end : f32) -> f32 {
+  if cut >= 0.999 { return 0.0; }
+  var denom = rd_uvw.x;
+  if axis == 1u { denom = rd_uvw.y; }
+  if axis == 2u { denom = rd_uvw.z; }
+  if abs(denom) < 0.0001 { return 0.0; }
+
+  let t = (cut - ro_uvw[axis]) / denom;
+  if t < t_start || t > t_end { return 0.0; }
+
+  let hit = ro_uvw + rd_uvw * t;
+  if !inside_cut_box(hit) { return 0.0; }
+  return 0.18;
+}
+
+fn source_value(s : vec4f) -> f32 {
+  switch rp.channel {
+    case 0u  : { return s.r; }
+    case 1u  : { return s.g; }
+    case 2u  : { return s.b; }
+    default  : { return s.a; }
+  }
+}
+
+fn formula_value(s : vec4f, uvw : vec3f) -> f32 {
+  switch rp.formula_mode {
+    case 1u: {
+      return abs(s.r - s.g);
+    }
+    case 2u: {
+      return clamp(length(s.ba - vec2f(0.5)) * 1.41421356, 0.0, 1.0);
+    }
+    case 3u: {
+      let phase = (s.r - s.g + uvw.x - uvw.y + uvw.z) * 18.8495559 + (s.b - s.a) * 6.2831853;
+      return 0.5 + 0.5 * sin(phase);
+    }
+    default: {
+      return source_value(s);
+    }
+  }
+}
+
+fn volume_color(uvw : vec3f) -> vec4f {
+  // Remap only live time history; baked parameter sweeps use Z directly.
+  var z_r = uvw.z;
+  if rp.z_mode == 0u {
+    z_r = fract(uvw.z + rp.ring_offset + 1.0);
+  }
+  let uvw_r = vec3f(uvw.x, uvw.y, z_r);
+  let s     = textureSampleLevel(vol_tex, vol_smp, uvw_r, 0.0);
+  let val   = formula_value(s, uvw);
+
+  let hue       = fract(val * rp.hue_freq + rp.hue_offset);
+  let color     = hue2rgb(hue);
+  // Opacity: sharp where state deviates from mid-point (chaotic) → MRI effect
+  let deviation = abs(val - 0.5) * 2.0;
+  let alpha     = clamp(pow(deviation, rp.opacity_power) * rp.density * rp.opacity_scale, 0.0, 1.0);
+  return vec4f(color * rp.brightness, alpha);
+}
+
+@fragment
+fn fs_main(in : VSOut) -> @location(0) vec4f {
+  // Reconstruct world-space ray
+  let near4 = cam.inv_vp * vec4f(in.ndc, -1.0, 1.0);
+  let far4  = cam.inv_vp * vec4f(in.ndc,  1.0, 1.0);
+  let p0    = near4.xyz / near4.w;
+  let p1    = far4.xyz  / far4.w;
+  let rd    = normalize(p1 - p0);
+  let ro    = cam.position;
+
+  let tr = ray_aabb(ro, rd);
+  if tr.x > tr.y { return vec4f(0.04, 0.04, 0.08, 1.0); }
+
+  let t_start = max(tr.x, 0.0);
+  let t_end   = tr.y;
+  let N       = 256;
+  let step    = (t_end - t_start) / f32(N);
+
+  var acc_rgb   = vec3f(0.0);
+  var acc_alpha = 0.0;
+
+  for (var i = 0; i < N; i++) {
+    let t   = t_start + (f32(i) + 0.5) * step;
+    let p   = ro + rd * t;
+    let uvw = p + 0.5; // [-0.5,0.5] → [0,1]
+
+    // Cross-section clipping: only render inside the cut box
+    if !inside_cut_box(uvw) { continue; }
+
+    let smp = volume_color(uvw);
+    let a   = smp.a * (1.0 - acc_alpha);
+    acc_rgb   += smp.rgb * a;
+    acc_alpha += a;
+
+    if acc_alpha > 0.98 { break; }
+  }
+
+  // Subtle cross-section plane glow at actual intersections with the clipped box.
+  let ro_uvw   = ro + 0.5;
+  let rd_uvw   = rd;
+  let edge_glow =
+    cut_plane_hit_glow(ro_uvw, rd_uvw, 0u, rp.cut_x, t_start, t_end) +
+    cut_plane_hit_glow(ro_uvw, rd_uvw, 1u, rp.cut_y, t_start, t_end) +
+    cut_plane_hit_glow(ro_uvw, rd_uvw, 2u, rp.cut_z, t_start, t_end);
+
+  let final_rgb = acc_rgb + vec3f(0.3, 0.5, 1.0) * edge_glow * (1.0 - acc_alpha);
+  return vec4f(final_rgb, 1.0);
+}
+`;

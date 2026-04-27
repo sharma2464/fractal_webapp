@@ -1,0 +1,378 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>Double Pendulum · Volume Chaos</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+    :root {
+      --bg:      #07070e;
+      --panel:   #0e0e1a;
+      --border:  #1e1e30;
+      --accent:  #5878ff;
+      --txt:     #c8c8e0;
+      --muted:   #555570;
+    }
+
+    body {
+      background: var(--bg);
+      color: var(--txt);
+      font-family: 'Segoe UI', system-ui, sans-serif;
+      min-height: 100vh;
+      padding: 1rem;
+    }
+
+    .app-shell {
+      display: grid;
+      grid-template-columns: 280px minmax(0, 1fr);
+      gap: 1rem;
+      min-height: calc(100vh - 2rem);
+      width: 100%;
+    }
+
+    .sidebar {
+      align-content: start;
+      display: flex;
+      flex-direction: column;
+      gap: .5rem;
+      max-height: calc(100vh - 2rem);
+      overflow-y: auto;
+      padding-right: .15rem;
+    }
+
+    .stage {
+      align-items: center;
+      display: flex;
+      flex-direction: column;
+      gap: .75rem;
+      justify-content: center;
+      min-width: 0;
+    }
+
+    /* ── Header ── */
+    header {
+      display: flex;
+      align-items: flex-start;
+      flex-direction: column;
+      gap: .65rem;
+      width: 100%;
+    }
+    h1 { font-size: .95rem; font-weight: 400; letter-spacing: .2em; color: var(--muted); text-transform: uppercase; }
+
+    /* ── Canvas ── */
+    #canvas {
+      border-radius: 10px;
+      box-shadow: 0 0 60px rgba(88,120,255,.12);
+      display: block;
+      cursor: crosshair;
+    }
+
+    /* ── Error ── */
+    #error {
+      display: none;
+      background: #300;
+      border: 1px solid #800;
+      border-radius: 8px;
+      color: #f88;
+      font-size: .85rem;
+      max-width: 480px;
+      padding: 1rem 1.5rem;
+      text-align: center;
+    }
+
+    /* ── Mode toggle ── */
+    .mode-row {
+      display: flex;
+      gap: .5rem;
+    }
+
+    /* ── Controls panel ── */
+    .panel {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: .55rem;
+      padding: .65rem .75rem;
+      width: 100%;
+    }
+    .panel summary {
+      color: var(--txt);
+      cursor: pointer;
+      font-size: .72rem;
+      font-weight: 600;
+      letter-spacing: .12em;
+      list-style: none;
+      text-transform: uppercase;
+    }
+    .panel summary::-webkit-details-marker { display: none; }
+    .panel summary::before { content: '▾ '; color: var(--accent); }
+    .panel:not([open]) summary::before { content: '▸ '; }
+
+    .ctrl {
+      display: flex;
+      flex-direction: column;
+      align-items: stretch;
+      gap: .12rem;
+    }
+    label {
+      font-size: .58rem;
+      letter-spacing: .1em;
+      color: var(--muted);
+      cursor: help;
+      text-transform: uppercase;
+    }
+    input[type=range] {
+      width: 100%;
+      accent-color: var(--accent);
+    }
+    select {
+      background: #0b0b16;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      color: var(--txt);
+      font-size: .68rem;
+      padding: .2rem .4rem;
+    }
+    .val { font-size: .66rem; color: var(--txt); min-width: 4ch; text-align: center; }
+
+    /* ── Channel buttons ── */
+    .channel-row {
+      display: flex;
+      gap: .35rem;
+      align-items: center;
+    }
+    .channel-row label { margin-right: .25rem; }
+
+    /* ── Buttons ── */
+    button {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      color: var(--txt);
+      cursor: pointer;
+      font-size: .7rem;
+      letter-spacing: .06em;
+      padding: .28rem .55rem;
+      transition: background .12s, border-color .12s, color .12s;
+    }
+    button:hover  { background: #16162a; border-color: var(--accent); color: #fff; }
+    button.active { background: #1a1a38; border-color: var(--accent); color: #a0b0ff; }
+
+    /* ── Cut controls (3D only) ── */
+    #cut-controls {
+      display: none;
+    }
+
+    /* ── Hints ── */
+    #camera-hint {
+      display: none;
+      font-size: .68rem;
+      color: var(--muted);
+      text-align: center;
+    }
+
+    .sep { width: 100%; height: 1px; background: var(--border); }
+
+    @media (max-width: 900px) {
+      .app-shell {
+        grid-template-columns: 1fr;
+      }
+      .sidebar {
+        max-height: none;
+        order: 2;
+      }
+      .stage {
+        order: 1;
+      }
+    }
+  </style>
+</head>
+<body>
+
+<div class="app-shell">
+<aside class="sidebar">
+<header>
+  <h1 title="GPU simulation of many double pendulums rendered as a 2D field or 3D time/parameter volume">Volume View</h1>
+  <div class="mode-row">
+    <button id="btn-2d" class="active" title="Render the current state texture: x=initial theta1, y=initial theta2, color=selected state channel">2D</button>
+    <button id="btn-3d" title="Ray-march the 3D texture: x/y=initial angles, z=time history or baked parameter sweep">3D</button>
+  </div>
+</header>
+
+<div id="error"></div>
+
+<!-- Main controls -->
+<details class="panel" open>
+<summary title="Simulation parameters for the Hamiltonian double-pendulum system">Input</summary>
+  <div class="ctrl">
+    <label title="RK4 integration steps per animation frame. Higher values advance simulation time faster.">Speed</label>
+    <input type="range" id="speed" min="0.01" max="5" value="1" step="0.01">
+    <span class="val" id="speed-val">1×</span>
+  </div>
+  <div class="ctrl">
+    <label title="Initial angle span for theta1 across the horizontal grid axis, centered on theta1_center.">X range</label>
+    <input type="range" id="th1-range" min="10" max="360" value="360" step="10">
+    <span class="val" id="th1-range-val">±180°</span>
+  </div>
+  <div class="ctrl">
+    <label title="Initial angle span for theta2 across the vertical grid axis, centered on theta2_center.">Y range</label>
+    <input type="range" id="th2-range" min="10" max="360" value="360" step="10">
+    <span class="val" id="th2-range-val">±180°</span>
+  </div>
+  <div class="ctrl">
+    <label title="Pre-integrates each pendulum by fx * offset seconds during reset, adding a time phase gradient across x.">Delay</label>
+    <input type="range" id="time-offset" min="0" max="10" value="0" step="0.1">
+    <span class="val" id="time-offset-val">0.0s</span>
+  </div>
+  <div class="ctrl">
+    <label title="Volume opacity multiplier applied after the scalar transfer formula. Higher values make the volume denser.">Density</label>
+    <input type="range" id="density" min="0.1" max="10" value="3" step="0.1">
+    <span class="val" id="density-val">3.0</span>
+  </div>
+  <div class="ctrl">
+    <label title="RGB multiplier applied after hue mapping in both 2D and 3D renderers.">Brightness</label>
+    <input type="range" id="brightness" min="0.2" max="3" value="1.2" step="0.05">
+    <span class="val" id="brightness-val">1.2</span>
+  </div>
+
+  <div class="sep"></div>
+
+  <div style="display:flex;flex-direction:column;align-items:center;gap:.4rem">
+    <label style="font-size:.65rem;letter-spacing:.1em;color:var(--muted);text-transform:uppercase" title="State vector component used as the scalar value for color and opacity: [theta1, theta2, p1, p2].">Color source</label>
+    <div class="channel-row">
+      <button class="channel-btn active" data-ch="0" title="theta1: first arm angle, normalized after wrapping to [-pi, pi]">A</button>
+      <button class="channel-btn"        data-ch="1" title="theta2: second arm angle, normalized after wrapping to [-pi, pi]">B</button>
+      <button class="channel-btn"        data-ch="2" title="p1: conjugate momentum for theta1, normalized by P_RANGE">C</button>
+      <button class="channel-btn"        data-ch="3" title="p2: conjugate momentum for theta2, normalized by P_RANGE">D</button>
+    </div>
+  </div>
+
+  <div class="sep"></div>
+
+  <div style="display:flex;gap:.4rem;align-items:flex-end">
+    <button id="btn-reset" title="Reinitialize all pendulum states from the current angle ranges and time offset.">Reset</button>
+    <button id="btn-pause" title="Pause or resume RK4 simulation updates. Rendering continues while paused.">Pause</button>
+    <button id="btn-shot" title="Render the current canvas to an offscreen texture and download it as a PNG.">PNG</button>
+  </div>
+</details>
+
+<!-- Quality controls -->
+<details class="panel" open>
+<summary title="GPU texture resolution and 3D volume z-axis mapping">Output</summary>
+  <div class="ctrl">
+    <label title="Number of simulated pendulums. The state buffer has resolution N x N.">Points</label>
+    <select id="sim-quality">
+      <option value="low">256²</option>
+      <option value="med">512²</option>
+      <option value="high" selected>1000²</option>
+    </select>
+  </div>
+  <div class="ctrl">
+    <label title="Number of 3D texture slices along z. In time mode this controls history length; in bake mode it controls parameter samples.">Layers</label>
+    <select id="z-depth">
+      <option value="64">64 slices</option>
+      <option value="128" selected>128 slices</option>
+      <option value="256">256 slices</option>
+      <option value="512">512 slices</option>
+    </select>
+  </div>
+  <div class="ctrl">
+    <label title="XY resolution of the display and 3D volume textures. Simulation is downsampled into this grid.">Quality</label>
+    <select id="vol-quality">
+      <option value="low">128²</option>
+      <option value="med">192²</option>
+      <option value="high" selected>256²</option>
+    </select>
+  </div>
+  <div class="ctrl">
+    <label title="Z coordinate meaning: live ring-buffer time, or a baked sweep over an initial condition parameter.">Mode</label>
+    <select id="z-axis">
+      <option value="0" selected>Time</option>
+      <option value="1">A spin</option>
+      <option value="2">B spin</option>
+      <option value="3">C angle</option>
+    </select>
+  </div>
+  <div class="ctrl">
+    <label title="Parameter interval for baked z sweeps. Values are sampled from -range/2 to +range/2.">Range</label>
+    <input type="range" id="z-range" min="0.1" max="12" value="2" step="0.1">
+    <span class="val" id="z-range-val">±1.0</span>
+  </div>
+  <div class="ctrl">
+    <label title="RK4 steps to run after initialization before writing each baked parameter slice.">Steps</label>
+    <input type="range" id="bake-steps" min="1" max="240" value="30" step="1">
+    <span class="val" id="bake-steps-val">30</span>
+  </div>
+  <div style="display:flex;gap:.4rem;align-items:flex-end">
+    <button id="btn-bake" title="Build the 3D texture by sweeping the selected z parameter and writing one volume slice per sample.">Bake</button>
+  </div>
+</details>
+
+<details class="panel" open>
+<summary title="Transfer function: maps scalar state values to hue and opacity">Style</summary>
+  <div class="ctrl">
+    <label title="Scalar equation used before color and opacity. Source uses the selected A/B/C/D channel; the other modes combine channels into new shapes.">Shape</label>
+    <select id="formula-mode">
+      <option value="0" selected>Source</option>
+      <option value="1">Gap</option>
+      <option value="2">Motion</option>
+      <option value="3">Wave</option>
+    </select>
+  </div>
+  <div class="ctrl">
+    <label title="Exponent in opacity = abs(value - 0.5)^power * density * scale. Higher values emphasize extremes.">Contrast</label>
+    <input type="range" id="opacity-power" min="0.5" max="6" value="2.5" step="0.1">
+    <span class="val" id="opacity-power-val">2.5</span>
+  </div>
+  <div class="ctrl">
+    <label title="Scalar multiplier in the opacity transfer function before clamping to [0, 1].">Opacity</label>
+    <input type="range" id="opacity-scale" min="0.02" max="0.4" value="0.12" step="0.01">
+    <span class="val" id="opacity-scale-val">0.12</span>
+  </div>
+  <div class="ctrl">
+    <label title="Global hue phase added to hue = fract(value * frequency + shift). Affects the entire 2D/3D visualization.">Color</label>
+    <input type="range" id="hue-offset" min="0" max="1" value="0" step="0.01">
+    <span class="val" id="hue-offset-val">0.00</span>
+  </div>
+  <div class="ctrl">
+    <label title="Frequency multiplier in hue = fract(value * frequency + shift). Higher values repeat the color ramp.">Repeat</label>
+    <input type="range" id="hue-frequency" min="0.25" max="4" value="1" step="0.05">
+    <span class="val" id="hue-frequency-val">1.00×</span>
+  </div>
+</details>
+
+<!-- Cross-section controls (3D only) -->
+<details class="panel" id="cut-controls" open>
+<summary title="Clip the visible 3D volume along each normalized axis">Crop</summary>
+  <div class="ctrl">
+    <label title="Clip plane along x, the theta1 initial-condition axis. 100% shows the full x range.">X</label>
+    <input type="range" id="cut-x" min="0" max="1" value="1" step="0.01">
+    <span class="val" id="cut-x-val">100%</span>
+  </div>
+  <div class="ctrl">
+    <label title="Clip plane along y, the theta2 initial-condition axis. 100% shows the full y range.">Y</label>
+    <input type="range" id="cut-y" min="0" max="1" value="1" step="0.01">
+    <span class="val" id="cut-y-val">100%</span>
+  </div>
+  <div class="ctrl">
+    <label id="cut-z-label" title="Clip plane along z. In time mode this is history depth; in bake mode this is the swept parameter axis.">Z</label>
+    <input type="range" id="cut-z" min="0" max="1" value="1" step="0.01">
+    <span class="val" id="cut-z-val">100%</span>
+  </div>
+</details>
+</aside>
+
+<main class="stage">
+  <canvas id="canvas"></canvas>
+  <p id="camera-hint">Drag to orbit · Scroll to zoom</p>
+</main>
+</div>
+
+<script src="shaders.js?v=5"></script>
+<script src="app.js?v=5"></script>
+</body>
+</html>
