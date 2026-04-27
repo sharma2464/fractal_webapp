@@ -124,9 +124,12 @@
       display: flex;
       flex-direction: column;
       gap: .55rem;
-      overflow: hidden;
-      padding: .7rem .75rem;
+      overflow: visible;
+      padding: .7rem .75rem .85rem;
       width: 100%;
+    }
+    .panel:not([open]) {
+      padding-bottom: .7rem;
     }
     .panel summary {
       color: var(--txt);
@@ -143,12 +146,19 @@
     .panel summary::-webkit-details-marker { display: none; }
     .panel summary::before { content: '▾ '; color: var(--accent-2); }
     .panel:not([open]) summary::before { content: '▸ '; }
+    .panel[open] summary {
+      margin-bottom: .2rem;
+    }
 
     .ctrl {
       display: flex;
       flex-direction: column;
       align-items: stretch;
       gap: .12rem;
+    }
+    .is-2d .only-3d,
+    .is-3d .only-2d {
+      display: none !important;
     }
     label {
       font-size: .58rem;
@@ -213,6 +223,23 @@
       font-size: .68rem;
       outline: none;
       padding: .32rem 1.4rem .32rem .45rem;
+    }
+    .check-row {
+      align-items: center;
+      display: flex;
+      gap: .45rem;
+      min-height: 1.3rem;
+    }
+    .check-row input {
+      accent-color: var(--accent-2);
+      height: .9rem;
+      width: .9rem;
+    }
+    .check-row label {
+      color: #c4c9e8;
+      cursor: help;
+      font-size: .62rem;
+      letter-spacing: .08em;
     }
     input:focus-visible,
     select:focus-visible,
@@ -295,7 +322,7 @@
     }
   </style>
 </head>
-<body>
+<body class="is-2d">
 
 <div class="app-shell">
 <aside class="sidebar">
@@ -379,7 +406,7 @@
       <option value="high" selected>1000²</option>
     </select>
   </div>
-  <div class="ctrl">
+  <div class="ctrl only-3d">
     <label title="Number of 3D texture slices along z. In time mode this controls history length; in bake mode it controls parameter samples.">Layers</label>
     <select id="z-depth">
       <option value="64">64 slices</option>
@@ -388,7 +415,7 @@
       <option value="512">512 slices</option>
     </select>
   </div>
-  <div class="ctrl">
+  <div class="ctrl only-3d">
     <label title="Physical Z stretch of the rendered box. This changes the visible cube depth, not just texture slice count.">Depth size</label>
     <input type="number" id="z-scale" min="0.25" max="12" value="1" step="0.25">
   </div>
@@ -400,7 +427,7 @@
       <option value="high" selected>256²</option>
     </select>
   </div>
-  <div class="ctrl">
+  <div class="ctrl only-3d">
     <label title="Z coordinate meaning: live ring-buffer time, or a baked sweep over an initial condition parameter.">Mode</label>
     <select id="z-axis">
       <option value="0" selected>Time</option>
@@ -409,17 +436,17 @@
       <option value="3">C angle</option>
     </select>
   </div>
-  <div class="ctrl">
+  <div class="ctrl only-3d">
     <label title="Parameter interval for baked z sweeps. Values are sampled from -range/2 to +range/2.">Range</label>
     <input type="range" id="z-range" min="0.1" max="12" value="2" step="0.1">
     <span class="val" id="z-range-val">±1.0</span>
   </div>
-  <div class="ctrl">
+  <div class="ctrl only-3d">
     <label title="RK4 steps to run after initialization before writing each baked parameter slice.">Steps</label>
     <input type="range" id="bake-steps" min="1" max="240" value="30" step="1">
     <span class="val" id="bake-steps-val">30</span>
   </div>
-  <div style="display:flex;gap:.4rem;align-items:flex-end">
+  <div class="only-3d" style="display:flex;gap:.4rem;align-items:flex-end">
     <button id="btn-bake" title="Build the 3D texture by sweeping the selected z parameter and writing one volume slice per sample.">Bake</button>
   </div>
 </details>
@@ -447,15 +474,27 @@
     <input type="range" id="noise-fade" min="0" max="1" value="0" step="0.01">
     <span class="val" id="noise-fade-val">0%</span>
   </div>
+  <div class="check-row">
+    <input type="checkbox" id="invert-clean">
+    <label for="invert-clean" title="Invert the Clean gate so stronger signals fade first and weaker regions remain.">Invert clean</label>
+  </div>
   <div class="ctrl">
     <label title="Exponent in opacity = abs(value - 0.5)^power * density * scale. Higher values emphasize extremes.">Contrast</label>
     <input type="range" id="opacity-power" min="0.5" max="6" value="2.5" step="0.1">
     <span class="val" id="opacity-power-val">2.5</span>
   </div>
+  <div class="check-row">
+    <input type="checkbox" id="invert-contrast">
+    <label for="invert-contrast" title="Invert the contrast curve so mid/weak scalar values become emphasized instead of extremes.">Invert contrast</label>
+  </div>
   <div class="ctrl">
     <label title="Scalar multiplier in the opacity transfer function before clamping to [0, 1].">Opacity</label>
     <input type="range" id="opacity-scale" min="0.02" max="0.4" value="0.12" step="0.01">
     <span class="val" id="opacity-scale-val">0.12</span>
+  </div>
+  <div class="check-row">
+    <input type="checkbox" id="invert-opacity">
+    <label for="invert-opacity" title="Invert opacity/intensity so transparent/weak regions become visible and strong regions recede.">Invert opacity</label>
   </div>
   <div class="ctrl">
     <label title="Global hue phase added to hue = fract(value * frequency + shift). Affects the entire 2D/3D visualization.">Color</label>
@@ -470,7 +509,7 @@
 </details>
 
 <!-- Cross-section controls (3D only) -->
-<details class="panel" id="cut-controls" open>
+<details class="panel only-3d" id="cut-controls" open>
 <summary title="Clip the visible 3D volume along each normalized axis">Crop</summary>
   <div class="ctrl">
     <label title="Clip plane along x, the theta1 initial-condition axis. 100% shows the full x range.">X</label>
@@ -496,7 +535,7 @@
 </main>
 </div>
 
-<script src="shaders.js?v=8"></script>
-<script src="app.js?v=8"></script>
+<script src="shaders.js?v=9"></script>
+<script src="app.js?v=9"></script>
 </body>
 </html>

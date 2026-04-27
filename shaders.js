@@ -170,7 +170,7 @@ struct RenderParams {
   hue_freq   : f32,
   formula_mode : u32,
   noise_fade   : f32,
-  color_mode   : u32,
+  render_flags  : u32,
   _p2          : u32,
 }
 
@@ -228,7 +228,19 @@ fn isolate_signal(s : vec4f, val : f32) -> f32 {
 
 fn clean_gate(s : vec4f, val : f32) -> f32 {
   let signal = isolate_signal(s, val);
-  return mix(1.0, smoothstep(0.18, 0.75, signal), rp.noise_fade);
+  var gate = smoothstep(0.18, 0.75, signal);
+  if (rp.render_flags & 2u) != 0u {
+    gate = 1.0 - gate;
+  }
+  return mix(1.0, gate, rp.noise_fade);
+}
+
+fn contrast_signal(val : f32) -> f32 {
+  var deviation = abs(val - 0.5) * 2.0;
+  if (rp.render_flags & 4u) != 0u {
+    deviation = 1.0 - deviation;
+  }
+  return clamp(deviation, 0.0, 1.0);
 }
 
 @vertex
@@ -247,8 +259,16 @@ fn fs_main(in : VSOut) -> @location(0) vec4f {
   let hue = fract(val * rp.hue_freq + rp.hue_offset);
   let gate = clean_gate(s, val);
   var rgb = hue2rgb(hue) * rp.brightness;
-  if rp.color_mode == 1u {
-    rgb = vec3f(clamp(val * rp.brightness, 0.0, 1.0));
+  if (rp.render_flags & 1u) != 0u {
+    var intensity = contrast_signal(val) * gate;
+    if (rp.render_flags & 8u) != 0u {
+      intensity = 1.0 - intensity;
+    }
+    rgb = vec3f(clamp(intensity * rp.brightness, 0.0, 1.0));
+    return vec4f(rgb, 1.0);
+  }
+  if (rp.render_flags & 8u) != 0u {
+    return vec4f(mix(rgb, vec3f(0.04, 0.04, 0.08), gate), 1.0);
   }
   return vec4f(mix(vec3f(0.04, 0.04, 0.08), rgb, gate), 1.0);
 }
@@ -277,7 +297,7 @@ struct RenderParams {
   formula_mode  : u32,
   noise_fade    : f32,
   z_scale       : f32,
-  color_mode    : u32,
+  render_flags  : u32,
 }
 
 @group(0) @binding(0) var<uniform> cam     : Camera;
@@ -376,7 +396,19 @@ fn isolate_signal(s : vec4f, val : f32) -> f32 {
 
 fn clean_gate(s : vec4f, val : f32) -> f32 {
   let signal = isolate_signal(s, val);
-  return mix(1.0, smoothstep(0.18, 0.75, signal), rp.noise_fade);
+  var gate = smoothstep(0.18, 0.75, signal);
+  if (rp.render_flags & 2u) != 0u {
+    gate = 1.0 - gate;
+  }
+  return mix(1.0, gate, rp.noise_fade);
+}
+
+fn contrast_signal(val : f32) -> f32 {
+  var deviation = abs(val - 0.5) * 2.0;
+  if (rp.render_flags & 4u) != 0u {
+    deviation = 1.0 - deviation;
+  }
+  return clamp(deviation, 0.0, 1.0);
 }
 
 fn volume_color(uvw : vec3f) -> vec4f {
@@ -391,12 +423,15 @@ fn volume_color(uvw : vec3f) -> vec4f {
 
   let hue       = fract(val * rp.hue_freq + rp.hue_offset);
   var color     = hue2rgb(hue);
-  if rp.color_mode == 1u {
+  if (rp.render_flags & 1u) != 0u {
     color = vec3f(1.0);
   }
-  // Opacity: sharp where state deviates from mid-point (chaotic) → MRI effect
-  let deviation = abs(val - 0.5) * 2.0;
-  let alpha     = clamp(pow(deviation, rp.opacity_power) * rp.density * rp.opacity_scale * clean_gate(s, val), 0.0, 1.0);
+  let contrast  = pow(contrast_signal(val), rp.opacity_power);
+  var alpha     = contrast * rp.density * rp.opacity_scale * clean_gate(s, val);
+  if (rp.render_flags & 8u) != 0u {
+    alpha = 1.0 - clamp(alpha, 0.0, 1.0);
+  }
+  alpha = clamp(alpha, 0.0, 1.0);
   return vec4f(color * rp.brightness, alpha);
 }
 

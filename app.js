@@ -170,6 +170,9 @@ class PendulumViz {
       hueFrequency: 1.0,
       formulaMode: 0,
       colorMode:   0,
+      invertClean: false,
+      invertContrast: false,
+      invertOpacity: false,
       noiseFade:  0.0,
       zScale:     1.0,
     };
@@ -450,6 +453,11 @@ class PendulumViz {
 
   _uploadRenderParams() {
     const p   = this.params;
+    const renderFlags =
+      p.colorMode |
+      (p.invertClean ? 2 : 0) |
+      (p.invertContrast ? 4 : 0) |
+      (p.invertOpacity ? 8 : 0);
     const buf = new ArrayBuffer(64);
     const v   = new DataView(buf);
     v.setFloat32(0,  p.cutX,                          true);
@@ -467,7 +475,7 @@ class PendulumViz {
     v.setUint32 (48, p.formulaMode,                   true);
     v.setFloat32(52, p.noiseFade,                     true);
     v.setFloat32(56, p.zScale,                        true);
-    v.setUint32 (60, p.colorMode,                     true);
+    v.setUint32 (60, renderFlags,                     true);
     this.device.queue.writeBuffer(this.renderParamsBuf, 0, buf);
 
     const buf2 = new ArrayBuffer(32);
@@ -478,7 +486,7 @@ class PendulumViz {
     v2.setFloat32(12, p.hueFrequency, true);
     v2.setUint32(16, p.formulaMode, true);
     v2.setFloat32(20, p.noiseFade, true);
-    v2.setUint32(24, p.colorMode, true);
+    v2.setUint32(24, renderFlags, true);
     v2.setUint32(28, 0, true);
     this.device.queue.writeBuffer(this.render2dParamsBuf, 0, buf2);
   }
@@ -836,6 +844,15 @@ class PendulumViz {
     document.getElementById('color-mode').addEventListener('change', e => {
       p.colorMode = parseInt(e.target.value);
     });
+    document.getElementById('invert-clean').addEventListener('change', e => {
+      p.invertClean = e.target.checked;
+    });
+    document.getElementById('invert-contrast').addEventListener('change', e => {
+      p.invertContrast = e.target.checked;
+    });
+    document.getElementById('invert-opacity').addEventListener('change', e => {
+      p.invertOpacity = e.target.checked;
+    });
 
     document.getElementById('sim-quality').addEventListener('change', e => {
       const q = SIM_QUALITY[e.target.value];
@@ -875,16 +892,18 @@ class PendulumViz {
     // Mode toggle
     document.getElementById('btn-2d').addEventListener('click', () => {
       this.mode = '2d';
+      document.body.classList.add('is-2d');
+      document.body.classList.remove('is-3d');
       document.getElementById('btn-2d').classList.add('active');
       document.getElementById('btn-3d').classList.remove('active');
-      document.getElementById('cut-controls').style.display = 'none';
       document.getElementById('camera-hint').style.display = 'none';
     });
     document.getElementById('btn-3d').addEventListener('click', () => {
       this.mode = '3d';
+      document.body.classList.add('is-3d');
+      document.body.classList.remove('is-2d');
       document.getElementById('btn-3d').classList.add('active');
       document.getElementById('btn-2d').classList.remove('active');
-      document.getElementById('cut-controls').style.display = 'flex';
       document.getElementById('camera-hint').style.display = 'block';
     });
 
