@@ -98,8 +98,8 @@ struct EncParams {
   z_slice : u32,
   sim_w   : u32,
   sim_h   : u32,
-  _p0     : u32,
-  _p1     : u32,
+  analysis_mode : u32,
+  frame_count   : u32,
   _p2     : u32,
   p_range : f32,
   _f0     : f32,
@@ -111,6 +111,7 @@ struct EncParams {
 @group(0) @binding(1) var                 disp    : texture_storage_2d<rgba16float, write>;
 @group(0) @binding(2) var                 vol     : texture_storage_3d<rgba16float, write>;
 @group(0) @binding(3) var<uniform>        params  : EncParams;
+@group(0) @binding(4) var<storage, read_write> analysis : array<f32>;
 
 // Wrap angle to [-PI, PI] then normalise to [0, 1]
 fn norm_angle(a : f32) -> f32 {
@@ -133,27 +134,64 @@ fn encode_state(s : vec4f) -> vec4f {
   );
 }
 
+fn sim_index_at(vx : u32, vy : u32, vw : u32, vh : u32) -> u32 {
+  let sx = u32(f32(vx) / f32(vw) * f32(params.sim_w));
+  let sy = u32(f32(vy) / f32(vh) * f32(params.sim_h));
+  return min(sy, params.sim_h - 1u) * params.sim_w + min(sx, params.sim_w - 1u);
+}
+
 fn sim_at_vol(vx : u32, vy : u32) -> vec4f {
-  let sx = u32(f32(vx) / f32(params.vol_w) * f32(params.sim_w));
-  let sy = u32(f32(vy) / f32(params.vol_h) * f32(params.sim_h));
-  return states[sy * params.sim_w + sx];
+  return states[sim_index_at(vx, vy, params.vol_w, params.vol_h)];
+}
+
+fn phase_distance(a : vec4f, b : vec4f) -> f32 {
+  let da = abs(encode_state(a) - encode_state(b));
+  return length(da);
+}
+
+fn lyapunov_proxy(vx : u32, vy : u32) -> f32 {
+  let idx = sim_index_at(vx, vy, params.vol_w, params.vol_h);
+  let x1 = min(idx + 1u, (idx / params.sim_w) * params.sim_w + params.sim_w - 1u);
+  let y1 = min(idx + params.sim_w, params.sim_w * params.sim_h - 1u);
+  let d = 0.5 * (phase_distance(states[idx], states[x1]) + phase_distance(states[idx], states[y1]));
+  return clamp(log2(1.0 + d * 32.0) / 5.0, 0.0, 1.0);
+}
+
+fn flip_time(idx : u32, s : vec4f) -> f32 {
+  let flipped = max(abs(s.x), abs(s.y)) >= 3.14159265359;
+  var first = analysis[idx];
+  if flipped && first <= 0.0 {
+    first = max(0.001, clamp(f32(params.frame_count) / 4096.0, 0.0, 1.0));
+    analysis[idx] = first;
+  }
+  return first;
+}
+
+fn encode_metric(vx : u32, vy : u32, vw : u32, vh : u32) -> vec4f {
+  let idx = sim_index_at(vx, vy, vw, vh);
+  let s = states[idx];
+  if params.analysis_mode == 1u {
+    let v = flip_time(idx, s);
+    return vec4f(v, v, v, 1.0);
+  }
+  if params.analysis_mode == 2u {
+    let v = lyapunov_proxy(vx, vy);
+    return vec4f(v, v, v, 1.0);
+  }
+  return encode_state(s);
 }
 
 @compute @workgroup_size(16, 16)
 fn encode_display(@builtin(global_invocation_id) gid : vec3u) {
   let dim = textureDimensions(disp);
   if gid.x >= dim.x || gid.y >= dim.y { return; }
-  let sx = u32(f32(gid.x) / f32(dim.x) * f32(params.sim_w));
-  let sy = u32(f32(gid.y) / f32(dim.y) * f32(params.sim_h));
-  let s = states[sy * params.sim_w + sx];
-  textureStore(disp, vec2u(gid.x, gid.y), encode_state(s));
+  textureStore(disp, vec2u(gid.x, gid.y), encode_metric(gid.x, gid.y, dim.x, dim.y));
 }
 
 @compute @workgroup_size(16, 16)
 fn encode_volume(@builtin(global_invocation_id) gid : vec3u) {
   if gid.x >= params.vol_w || gid.y >= params.vol_h { return; }
-  let s = sim_at_vol(gid.x, gid.y);
-  textureStore(vol, vec3u(gid.x, gid.y, params.z_slice), encode_state(s));
+  textureStore(vol, vec3u(gid.x, gid.y, params.z_slice), encode_metric(gid.x, gid.y, params.vol_w, params.vol_h));
 }
 `;
 
@@ -171,12 +209,18 @@ struct RenderParams {
   formula_mode : u32,
   noise_fade   : f32,
   render_flags  : u32,
-  _p2          : u32,
+  analysis_mode : u32,
+  opacity_power : f32,
+  opacity_scale : f32,
+  _p0          : u32,
+  _p1          : u32,
 }
 
 @group(0) @binding(0) var disp_tex : texture_2d<f32>;
 @group(0) @binding(1) var disp_smp : sampler;
 @group(0) @binding(2) var<uniform> rp : RenderParams;
+@group(0) @binding(3) var tf_tex : texture_2d<f32>;
+@group(0) @binding(4) var tf_smp : sampler;
 
 struct VSOut {
   @builtin(position) pos : vec4f,
@@ -191,6 +235,9 @@ fn hue2rgb(h : f32) -> vec3f {
 }
 
 fn source_value(s : vec4f) -> f32 {
+  if rp.analysis_mode != 0u {
+    return s.r;
+  }
   switch rp.channel {
     case 0u  : { return s.r; }
     case 1u  : { return s.g; }
@@ -256,9 +303,13 @@ fn fs_main(in : VSOut) -> @location(0) vec4f {
   let uv = vec2f(in.uv.x, 1.0 - in.uv.y);
   let s  = textureSampleLevel(disp_tex, disp_smp, uv, 0.0);
   let val = formula_value(s, uv);
+  let tf = textureSampleLevel(tf_tex, tf_smp, vec2f(clamp(val, 0.0, 1.0), 0.5), 0.0);
   let hue = fract(val * rp.hue_freq + rp.hue_offset);
   let gate = clean_gate(s, val);
   var rgb = hue2rgb(hue) * rp.brightness;
+  if (rp.render_flags & 16u) != 0u {
+    return vec4f(mix(vec3f(0.04, 0.04, 0.08), tf.rgb * rp.brightness, tf.a * gate), 1.0);
+  }
   if (rp.render_flags & 1u) != 0u {
     var intensity = contrast_signal(val) * gate;
     if (rp.render_flags & 8u) != 0u {
@@ -298,12 +349,18 @@ struct RenderParams {
   noise_fade    : f32,
   z_scale       : f32,
   render_flags  : u32,
+  analysis_mode : u32,
+  slice_axis    : u32,
+  _p0           : u32,
+  _p1           : u32,
 }
 
 @group(0) @binding(0) var<uniform> cam     : Camera;
 @group(0) @binding(1) var<uniform> rp      : RenderParams;
 @group(0) @binding(2) var          vol_tex : texture_3d<f32>;
 @group(0) @binding(3) var          vol_smp : sampler;
+@group(0) @binding(4) var          tf_tex  : texture_2d<f32>;
+@group(0) @binding(5) var          tf_smp  : sampler;
 
 struct VSOut {
   @builtin(position) pos : vec4f,
@@ -355,10 +412,16 @@ fn cut_plane_hit_glow(ro_uvw : vec3f, rd_uvw : vec3f, axis : u32, cut : f32, t_s
 
   let hit = ro_uvw + rd_uvw * t;
   if !inside_cut_box(hit) { return 0.0; }
-  return 0.18;
+  if axis == rp.slice_axis {
+    return 0.34;
+  }
+  return 0.2;
 }
 
 fn source_value(s : vec4f) -> f32 {
+  if rp.analysis_mode != 0u {
+    return s.r;
+  }
   switch rp.channel {
     case 0u  : { return s.r; }
     case 1u  : { return s.g; }
@@ -420,6 +483,7 @@ fn volume_color(uvw : vec3f) -> vec4f {
   let uvw_r = vec3f(uvw.x, uvw.y, z_r);
   let s     = textureSampleLevel(vol_tex, vol_smp, uvw_r, 0.0);
   let val   = formula_value(s, uvw);
+  let tf    = textureSampleLevel(tf_tex, tf_smp, vec2f(clamp(val, 0.0, 1.0), 0.5), 0.0);
 
   let hue       = fract(val * rp.hue_freq + rp.hue_offset);
   var color     = hue2rgb(hue);
@@ -432,6 +496,10 @@ fn volume_color(uvw : vec3f) -> vec4f {
     alpha = 1.0 - clamp(alpha, 0.0, 1.0);
   }
   alpha = clamp(alpha, 0.0, 1.0);
+  if (rp.render_flags & 16u) != 0u {
+    color = tf.rgb;
+    alpha = clamp(alpha * tf.a * 2.0, 0.0, 1.0);
+  }
   return vec4f(color * rp.brightness, alpha);
 }
 
@@ -451,7 +519,15 @@ fn fs_main(in : VSOut) -> @location(0) vec4f {
   let t_start = max(tr.x, 0.0);
   let t_end   = tr.y;
   let ray_len = t_end - t_start;
-  let N       = i32(clamp(ray_len * 192.0, 72.0, 256.0));
+  var samples_per_unit = 192.0;
+  var min_samples = 72.0;
+  var max_samples = 256.0;
+  if (rp.render_flags & 32u) != 0u {
+    samples_per_unit = 128.0;
+    min_samples = 48.0;
+    max_samples = 168.0;
+  }
+  let N       = i32(clamp(ray_len * samples_per_unit, min_samples, max_samples));
   let step    = (t_end - t_start) / f32(N);
 
   var acc_rgb   = vec3f(0.0);
@@ -482,7 +558,8 @@ fn fs_main(in : VSOut) -> @location(0) vec4f {
     cut_plane_hit_glow(ro_uvw, rd_uvw, 1u, rp.cut_y, t_start, t_end) +
     cut_plane_hit_glow(ro_uvw, rd_uvw, 2u, rp.cut_z, t_start, t_end);
 
-  let final_rgb = acc_rgb + vec3f(0.3, 0.5, 1.0) * edge_glow * (1.0 - acc_alpha);
+  let plane_visibility = smoothstep(0.03, 0.22, acc_alpha);
+  let final_rgb = acc_rgb + vec3f(0.22, 0.38, 0.85) * edge_glow * plane_visibility * (1.0 - acc_alpha);
   return vec4f(final_rgb, 1.0);
 }
 `;

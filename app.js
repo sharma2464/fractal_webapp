@@ -148,6 +148,9 @@ class PendulumViz {
     this.zMode     = 0;              // 0=time, 1=baked parameter sweep
     this.baking    = false;
     this.uniformCache = {};
+    this.mouseUV = null;
+    this.lastInspectTime = 0;
+    this.timelineLastTime = performance.now();
 
     // UI params
     this.params = {
@@ -180,6 +183,17 @@ class PendulumViz {
       noiseFade:  0.0,
       zScale:     1.0,
       autoQuality: true,
+      analysisMode: 0,
+      useTransfer: false,
+      tfLow: '#080812',
+      tfHigh: '#66e4ff',
+      tfAlpha: 1.0,
+      timelineOffset: 0,
+      timelineSpeed: 0.25,
+      timelinePlay: false,
+      timelineFreeze: false,
+      sliceAxis: 2,
+      dragSlice: false,
     };
   }
 
@@ -236,6 +250,7 @@ class PendulumViz {
     this.cameraBuf?.destroy();
     this.renderParamsBuf?.destroy();
     this.render2dParamsBuf?.destroy();
+    this.analysisBuf?.destroy();
 
     // Simulation state: simW×simH × vec4f
     this.stateBuf = dev.createBuffer({
@@ -263,14 +278,19 @@ class PendulumViz {
 
     // RenderParams uniform (64 bytes)
     this.renderParamsBuf = dev.createBuffer({
-      size:  64,
+      size:  80,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
 
     // 2D RenderParams uniform (32 bytes)
     this.render2dParamsBuf = dev.createBuffer({
-      size:  32,
+      size:  48,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+
+    this.analysisBuf = dev.createBuffer({
+      size:  this.simW * this.simH * 4,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
     });
   }
 
@@ -279,12 +299,13 @@ class PendulumViz {
 
     this.dispTex?.destroy();
     this.volTex?.destroy();
+    this.tfTex?.destroy();
 
     // 2D display texture (current sim frame → display)
     this.dispTex = dev.createTexture({
       size:      [this.volW, this.volH],
       format:    'rgba16float',
-      usage:     GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING,
+      usage:     GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC,
     });
 
     // 3D volume texture (time history ring buffer)
@@ -292,7 +313,13 @@ class PendulumViz {
       size:      [this.volW, this.volH, this.volD],
       dimension: '3d',
       format:    'rgba16float',
-      usage:     GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING,
+      usage:     GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC,
+    });
+
+    this.tfTex = dev.createTexture({
+      size:   [256, 1],
+      format: 'rgba8unorm',
+      usage:  GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
     });
 
     // Samplers
@@ -303,6 +330,13 @@ class PendulumViz {
       addressModeV: 'repeat',
       addressModeW: 'repeat',
     });
+    this.clampSampler = dev.createSampler({
+      magFilter:    'linear',
+      minFilter:    'linear',
+      addressModeU: 'clamp-to-edge',
+      addressModeV: 'clamp-to-edge',
+    });
+    this._uploadTransferTexture();
   }
 
   // ── Pipelines ───────────────────────────────────────────────────────────────
@@ -372,6 +406,7 @@ class PendulumViz {
         { binding: 0, resource: { buffer: this.stateBuf } },
         { binding: 1, resource: this.dispTex.createView() },
         { binding: 3, resource: { buffer: this.encParamsBuf } },
+        { binding: 4, resource: { buffer: this.analysisBuf } },
       ],
     });
     this.encVolBG = dev.createBindGroup({
@@ -380,6 +415,7 @@ class PendulumViz {
         { binding: 0, resource: { buffer: this.stateBuf } },
         { binding: 2, resource: this.volTex.createView({ dimension: '3d' }) },
         { binding: 3, resource: { buffer: this.encParamsBuf } },
+        { binding: 4, resource: { buffer: this.analysisBuf } },
       ],
     });
 
@@ -390,6 +426,8 @@ class PendulumViz {
         { binding: 0, resource: this.dispTex.createView() },
         { binding: 1, resource: this.linearSampler },
         { binding: 2, resource: { buffer: this.render2dParamsBuf } },
+        { binding: 3, resource: this.tfTex.createView() },
+        { binding: 4, resource: this.clampSampler },
       ],
     });
 
@@ -401,6 +439,8 @@ class PendulumViz {
         { binding: 1, resource: { buffer: this.renderParamsBuf } },
         { binding: 2, resource: this.volTex.createView({ dimension: '3d' }) },
         { binding: 3, resource: this.linearSampler },
+        { binding: 4, resource: this.tfTex.createView() },
+        { binding: 5, resource: this.clampSampler },
       ],
     });
   }
@@ -408,6 +448,32 @@ class PendulumViz {
   // ── Uniform Uploads ─────────────────────────────────────────────────────────
   _invalidateUniforms() {
     this.uniformCache = {};
+  }
+
+  _hexToRgb(hex) {
+    const n = parseInt(hex.replace('#', ''), 16);
+    return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+  }
+
+  _uploadTransferTexture() {
+    if (!this.device || !this.tfTex) return;
+    const low = this._hexToRgb(this.params.tfLow);
+    const high = this._hexToRgb(this.params.tfHigh);
+    const data = new Uint8Array(256 * 4);
+    for (let i = 0; i < 256; i++) {
+      const t = i / 255;
+      const a = Math.pow(t, Math.max(0.05, this.params.tfAlpha));
+      data[i * 4 + 0] = Math.round(low[0] * (1 - t) + high[0] * t);
+      data[i * 4 + 1] = Math.round(low[1] * (1 - t) + high[1] * t);
+      data[i * 4 + 2] = Math.round(low[2] * (1 - t) + high[2] * t);
+      data[i * 4 + 3] = Math.round(a * 255);
+    }
+    this.device.queue.writeTexture(
+      { texture: this.tfTex },
+      data,
+      { bytesPerRow: 256 * 4 },
+      { width: 256, height: 1 }
+    );
   }
 
   _uploadSimParams(zAxis = 0, zValue = 0, steps = this.params.steps, force = false) {
@@ -436,7 +502,10 @@ class PendulumViz {
   }
 
   _uploadEncParams(force = false) {
-    const key = [this.volW, this.volH, this.currentZ, this.simW, this.simH, P_RANGE].join('|');
+    const key = [
+      this.volW, this.volH, this.currentZ, this.simW, this.simH,
+      this.params.analysisMode, this.frameCount, P_RANGE,
+    ].join('|');
     if (!force && this.uniformCache.enc === key) return;
     this.uniformCache.enc = key;
     const buf = new ArrayBuffer(48);
@@ -446,8 +515,8 @@ class PendulumViz {
     v.setUint32 (8,  this.currentZ,   true);
     v.setUint32 (12, this.simW,       true);
     v.setUint32 (16, this.simH,       true);
-    v.setUint32 (20, 0,               true); // padding
-    v.setUint32 (24, 0,               true);
+    v.setUint32 (20, this.params.analysisMode, true);
+    v.setUint32 (24, this.frameCount, true);
     v.setUint32 (28, 0,               true);
     v.setFloat32(32, P_RANGE,         true);
     v.setFloat32(36, 0,               true);
@@ -482,25 +551,30 @@ class PendulumViz {
       p.colorMode |
       (p.invertClean ? 2 : 0) |
       (p.invertContrast ? 4 : 0) |
-      (p.invertOpacity ? 8 : 0);
+      (p.invertOpacity ? 8 : 0) |
+      (p.useTransfer ? 16 : 0) |
+      (document.body.classList.contains('is-zen') ? 32 : 0);
+    const ringOffset = this._viewRingOffset();
     const render3dKey = [
-      p.cutX, p.cutY, p.cutZ, this.currentZ, this.volD, p.density, p.brightness,
+      p.cutX, p.cutY, p.cutZ, ringOffset, this.volD, p.density, p.brightness,
       p.channel, this.zMode, p.opacityPower, p.opacityScale, p.hueOffset,
       p.hueFrequency, p.formulaMode, p.noiseFade, p.zScale, renderFlags,
+      p.analysisMode, p.sliceAxis,
     ].join('|');
     const render2dKey = [
       p.channel, p.brightness, p.hueOffset, p.hueFrequency,
-      p.formulaMode, p.noiseFade, renderFlags,
+      p.formulaMode, p.noiseFade, renderFlags, p.analysisMode,
+      p.opacityPower, p.opacityScale,
     ].join('|');
 
     if (force || this.uniformCache.render3d !== render3dKey) {
       this.uniformCache.render3d = render3dKey;
-      const buf = new ArrayBuffer(64);
+      const buf = new ArrayBuffer(80);
       const v   = new DataView(buf);
       v.setFloat32(0,  p.cutX,                          true);
       v.setFloat32(4,  p.cutY,                          true);
       v.setFloat32(8,  p.cutZ,                          true);
-      v.setFloat32(12, this.currentZ / this.volD,       true);
+      v.setFloat32(12, ringOffset,                      true);
       v.setFloat32(16, p.density,                       true);
       v.setFloat32(20, p.brightness,                    true);
       v.setUint32 (24, p.channel,                       true);
@@ -513,12 +587,16 @@ class PendulumViz {
       v.setFloat32(52, p.noiseFade,                     true);
       v.setFloat32(56, p.zScale,                        true);
       v.setUint32 (60, renderFlags,                     true);
+      v.setUint32 (64, p.analysisMode,                  true);
+      v.setUint32 (68, p.sliceAxis,                     true);
+      v.setUint32 (72, 0,                               true);
+      v.setUint32 (76, 0,                               true);
       this.device.queue.writeBuffer(this.renderParamsBuf, 0, buf);
     }
 
     if (force || this.uniformCache.render2d !== render2dKey) {
       this.uniformCache.render2d = render2dKey;
-      const buf2 = new ArrayBuffer(32);
+      const buf2 = new ArrayBuffer(48);
       const v2   = new DataView(buf2);
       v2.setUint32(0, p.channel,    true);
       v2.setFloat32(4, p.brightness, true);
@@ -527,7 +605,11 @@ class PendulumViz {
       v2.setUint32(16, p.formulaMode, true);
       v2.setFloat32(20, p.noiseFade, true);
       v2.setUint32(24, renderFlags, true);
-      v2.setUint32(28, 0, true);
+      v2.setUint32(28, p.analysisMode, true);
+      v2.setFloat32(32, p.opacityPower, true);
+      v2.setFloat32(36, p.opacityScale, true);
+      v2.setUint32(40, 0, true);
+      v2.setUint32(44, 0, true);
       this.device.queue.writeBuffer(this.render2dParamsBuf, 0, buf2);
     }
   }
@@ -536,6 +618,7 @@ class PendulumViz {
   _dispatchInit(zAxis = 0, zValue = 0) {
     this._uploadSimParams(zAxis, zValue, this.params.steps, true);
     const enc  = this.device.createCommandEncoder();
+    enc.clearBuffer(this.analysisBuf);
     const pass = enc.beginComputePass();
     pass.setPipeline(this.initPipeline);
     pass.setBindGroup(0, this.simBG);
@@ -560,6 +643,25 @@ class PendulumViz {
 
   _nextFrame() {
     return new Promise(resolve => requestAnimationFrame(resolve));
+  }
+
+  _viewRingOffset() {
+    if (this.zMode !== 0) return this.currentZ / this.volD;
+    if (this.params.timelineFreeze || this.params.timelinePlay) return this.params.timelineOffset;
+    return this.currentZ / this.volD;
+  }
+
+  _advanceTimeline() {
+    const now = performance.now();
+    const dt = (now - this.timelineLastTime) / 1000;
+    this.timelineLastTime = now;
+    if (this.params.timelinePlay) {
+      this.params.timelineOffset = (this.params.timelineOffset + dt * this.params.timelineSpeed + 1) % 1;
+      const el = document.getElementById('timeline-position');
+      const val = document.getElementById('timeline-position-val');
+      if (el) el.value = this.params.timelineOffset.toFixed(3);
+      if (val) val.textContent = `${Math.round(this.params.timelineOffset * 100)}%`;
+    }
   }
 
   async _bakeParamSweep() {
@@ -693,6 +795,7 @@ class PendulumViz {
   _loop() {
     requestAnimationFrame(() => this._loop());
     this._updateFrameStats();
+    this._advanceTimeline();
 
     if (this.baking) { this._render(); return; }
     if (this.paused) { this._render(); return; }
@@ -803,10 +906,139 @@ class PendulumViz {
     pass.end();
   }
 
+  _setControl(id, value) {
+    const el = document.getElementById(id);
+    if (!el) return;
+    if (el.type === 'checkbox') {
+      el.checked = Boolean(value);
+    } else {
+      el.value = value;
+    }
+    el.dispatchEvent(new Event('input'));
+    el.dispatchEvent(new Event('change'));
+  }
+
+  _applyPreset(name) {
+    const presets = {
+      mri:    { formulaMode: 0, colorMode: 1, useTransfer: true, tfLow: '#000000', tfHigh: '#ffffff', tfAlpha: 0.75, opacityPower: 1.8, opacityScale: 0.18, density: 4.5, noiseFade: 0.2 },
+      mono:   { formulaMode: 0, colorMode: 1, useTransfer: false, opacityPower: 1.2, opacityScale: 0.2, density: 3.2, noiseFade: 0.0, invertOpacity: false },
+      wave:   { formulaMode: 3, colorMode: 0, useTransfer: true, tfLow: '#050617', tfHigh: '#66e4ff', tfAlpha: 0.55, opacityPower: 2.0, opacityScale: 0.16, density: 5.2, noiseFade: 0.55, hueFrequency: 2.2 },
+      motion: { formulaMode: 2, colorMode: 0, useTransfer: false, opacityPower: 3.0, opacityScale: 0.14, density: 4.0, noiseFade: 0.4, hueOffset: 0.62 },
+      gap:    { formulaMode: 1, colorMode: 0, useTransfer: true, tfLow: '#09020f', tfHigh: '#ffcc66', tfAlpha: 0.65, opacityPower: 2.4, opacityScale: 0.18, density: 4.8, noiseFade: 0.7 },
+    };
+    const preset = presets[name];
+    if (!preset) return;
+    Object.assign(this.params, preset);
+    this._syncUIFromParams();
+    this._uploadTransferTexture();
+  }
+
+  _syncUIFromParams() {
+    const p = this.params;
+    const values = {
+      'formula-mode': p.formulaMode,
+      'color-mode': p.colorMode,
+      'tf-enabled': p.useTransfer ? 1 : 0,
+      'tf-low': p.tfLow,
+      'tf-high': p.tfHigh,
+      'tf-alpha': p.tfAlpha,
+      'opacity-power': p.opacityPower,
+      'opacity-scale': p.opacityScale,
+      'density': p.density,
+      'noise-fade': p.noiseFade,
+      'hue-offset': p.hueOffset,
+      'hue-frequency': p.hueFrequency,
+    };
+    Object.entries(values).forEach(([id, value]) => this._setControl(id, value));
+    this._setControl('invert-opacity', p.invertOpacity);
+  }
+
+  _cameraState() {
+    return {
+      azimuth: this.camera.azimuth,
+      elevation: this.camera.elevation,
+      radius: this.camera.radius,
+      target: [...this.camera.target],
+    };
+  }
+
+  _restoreCamera(state) {
+    if (!state) return;
+    this.camera.azimuth = state.azimuth;
+    this.camera.elevation = state.elevation;
+    this.camera.radius = state.radius;
+    this.camera.target = [...state.target];
+    this._uploadCameraParams(true);
+  }
+
+  _halfToFloat(h) {
+    const s = (h & 0x8000) ? -1 : 1;
+    const e = (h >> 10) & 0x1f;
+    const f = h & 0x03ff;
+    if (e === 0) return s * Math.pow(2, -14) * (f / 1024);
+    if (e === 31) return f ? NaN : s * Infinity;
+    return s * Math.pow(2, e - 15) * (1 + f / 1024);
+  }
+
+  _queueInspect(e) {
+    const rect = this.canvas.getBoundingClientRect();
+    const x = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    const y = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+    this.mouseUV = { x, y };
+    const now = performance.now();
+    if (now - this.lastInspectTime < 150) return;
+    this.lastInspectTime = now;
+    this._inspectAt(x, y).catch(() => {});
+  }
+
+  async _inspectAt(x, y) {
+    if (!this.device || !this.mouseUV) return;
+    const is3d = this.mode === '3d';
+    const tex = is3d ? this.volTex : this.dispTex;
+    const width = this.volW;
+    const height = this.volH;
+    const px = Math.max(0, Math.min(width - 1, Math.floor(x * width)));
+    const py = Math.max(0, Math.min(height - 1, Math.floor((1 - y) * height)));
+    const pz = is3d ? Math.max(0, Math.min(this.volD - 1, Math.floor(this._viewRingOffset() * this.volD))) : 0;
+    const readBuffer = this.device.createBuffer({
+      size: 256,
+      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+    });
+    const enc = this.device.createCommandEncoder();
+    enc.copyTextureToBuffer(
+      { texture: tex, origin: is3d ? { x: px, y: py, z: pz } : { x: px, y: py } },
+      { buffer: readBuffer, bytesPerRow: 256, rowsPerImage: 1 },
+      { width: 1, height: 1, depthOrArrayLayers: 1 }
+    );
+    this.device.queue.submit([enc.finish()]);
+    await readBuffer.mapAsync(GPUMapMode.READ);
+    const dv = new DataView(readBuffer.getMappedRange());
+    const vals = [0, 2, 4, 6].map(o => this._halfToFloat(dv.getUint16(o, true)));
+    readBuffer.unmap();
+    readBuffer.destroy();
+
+    const label = this.params.analysisMode === 1 ? 'flip' : this.params.analysisMode === 2 ? 'lyap' : 'state';
+    const zText = is3d ? ` z=${pz}/${this.volD - 1}` : '';
+    const valueText = this.params.analysisMode === 0
+      ? `A=${vals[0].toFixed(3)} B=${vals[1].toFixed(3)} C=${vals[2].toFixed(3)} D=${vals[3].toFixed(3)}`
+      : `${label}=${vals[0].toFixed(3)}`;
+    const el = document.getElementById('inspector');
+    if (el) el.textContent = `uv=${x.toFixed(3)},${(1 - y).toFixed(3)}${zText}\n${valueText}`;
+  }
+
   // ── Camera orbit ────────────────────────────────────────────────────────────
   _setupCamera() {
     const canvas = this.canvas;
     let drag = false, pan = false, lastX = 0, lastY = 0;
+    const moveSlice = dy => {
+      const key = ['cutX', 'cutY', 'cutZ'][this.params.sliceAxis];
+      const id = ['cut-x', 'cut-y', 'cut-z'][this.params.sliceAxis];
+      this.params[key] = Math.max(0, Math.min(1, this.params[key] - dy * 0.0025));
+      const el = document.getElementById(id);
+      const val = document.getElementById(id + '-val');
+      if (el) el.value = this.params[key].toFixed(3);
+      if (val) val.textContent = `${Math.round(this.params[key] * 100)}%`;
+    };
 
     canvas.addEventListener('mousedown', e => {
       if (this.mode !== '3d') return;
@@ -817,7 +1049,9 @@ class PendulumViz {
       if (!drag) return;
       const dx = e.clientX - lastX, dy = e.clientY - lastY;
       lastX = e.clientX; lastY = e.clientY;
-      if (pan || e.shiftKey) {
+      if (this.params.dragSlice) {
+        moveSlice(dy);
+      } else if (pan || e.shiftKey) {
         this.camera.pan(dx, dy);
       } else {
         this.camera.azimuth   -= dx * 0.005;
@@ -854,6 +1088,12 @@ class PendulumViz {
       }
     }, { passive: true });
     canvas.addEventListener('touchend', () => { drag = false; pan = false; }, { passive: true });
+    canvas.addEventListener('mousemove', e => this._queueInspect(e));
+    canvas.addEventListener('mouseleave', () => {
+      this.mouseUV = null;
+      const el = document.getElementById('inspector');
+      if (el) el.textContent = 'Move over the canvas to inspect values.';
+    });
   }
 
   // ── UI Bindings ─────────────────────────────────────────────────────────────
@@ -930,6 +1170,53 @@ class PendulumViz {
     bind('hue-frequency', 'hueFrequency', v => parseFloat(v), v => `${parseFloat(v).toFixed(2)}×`);
     bind('noise-fade', 'noiseFade', v => parseFloat(v), v => `${Math.round(parseFloat(v) * 100)}%`);
     bindNumber('z-scale', 'zScale', v => Math.max(0.25, parseFloat(v) || 1));
+    bind('tf-alpha', 'tfAlpha', v => parseFloat(v), v => parseFloat(v).toFixed(2), () => this._uploadTransferTexture());
+    bind('timeline-position', 'timelineOffset', v => parseFloat(v), v => `${Math.round(parseFloat(v) * 100)}%`);
+    bind('timeline-speed', 'timelineSpeed', v => parseFloat(v), v => `${parseFloat(v).toFixed(2)}×`);
+    document.getElementById('analysis-mode').addEventListener('change', e => {
+      p.analysisMode = parseInt(e.target.value);
+      if (p.analysisMode !== 0) p.channel = 0;
+      this._dispatchInit();
+    });
+    document.getElementById('tf-enabled').addEventListener('change', e => {
+      p.useTransfer = e.target.value === '1';
+    });
+    document.getElementById('tf-low').addEventListener('input', e => {
+      p.tfLow = e.target.value;
+      this._uploadTransferTexture();
+    });
+    document.getElementById('tf-high').addEventListener('input', e => {
+      p.tfHigh = e.target.value;
+      this._uploadTransferTexture();
+    });
+    document.getElementById('timeline-freeze').addEventListener('change', e => {
+      p.timelineFreeze = e.target.checked;
+    });
+    document.getElementById('timeline-play').addEventListener('click', function() {
+      const app = window._pendulumApp;
+      app.params.timelinePlay = !app.params.timelinePlay;
+      app.timelineLastTime = performance.now();
+      this.textContent = app.params.timelinePlay ? 'Stop time' : 'Play time';
+      this.classList.toggle('active', app.params.timelinePlay);
+    });
+    document.getElementById('slice-axis').addEventListener('change', e => {
+      p.sliceAxis = parseInt(e.target.value);
+    });
+    document.getElementById('drag-slice').addEventListener('change', e => {
+      p.dragSlice = e.target.checked;
+    });
+    document.getElementById('visual-preset').addEventListener('change', e => this._applyPreset(e.target.value));
+    document.querySelectorAll('.cam-save').forEach(btn => {
+      btn.addEventListener('click', () => {
+        localStorage.setItem(`pendulum-camera-${btn.dataset.slot}`, JSON.stringify(this._cameraState()));
+      });
+    });
+    document.querySelectorAll('.cam-load').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const raw = localStorage.getItem(`pendulum-camera-${btn.dataset.slot}`);
+        if (raw) this._restoreCamera(JSON.parse(raw));
+      });
+    });
     document.getElementById('formula-mode').addEventListener('change', e => {
       p.formulaMode = parseInt(e.target.value);
     });
@@ -993,6 +1280,7 @@ class PendulumViz {
       document.getElementById('btn-2d').classList.add('active');
       document.getElementById('btn-3d').classList.remove('active');
       document.getElementById('camera-hint').style.display = 'none';
+      requestAnimationFrame(resize);
     });
     document.getElementById('btn-3d').addEventListener('click', () => {
       this.mode = '3d';
@@ -1001,6 +1289,22 @@ class PendulumViz {
       document.getElementById('btn-3d').classList.add('active');
       document.getElementById('btn-2d').classList.remove('active');
       document.getElementById('camera-hint').style.display = 'block';
+      requestAnimationFrame(resize);
+    });
+    document.getElementById('btn-zen').addEventListener('click', async () => {
+      if (document.fullscreenElement) {
+        await document.exitFullscreen();
+      } else {
+        await document.documentElement.requestFullscreen();
+      }
+    });
+    document.addEventListener('fullscreenchange', () => {
+      const active = Boolean(document.fullscreenElement);
+      document.body.classList.toggle('is-zen', active);
+      const btn = document.getElementById('btn-zen');
+      btn.textContent = active ? 'Exit' : 'Zen';
+      btn.classList.toggle('active', active);
+      requestAnimationFrame(resize);
     });
 
     // Reset
@@ -1026,6 +1330,22 @@ class PendulumViz {
     const resize = () => {
       const stage = document.querySelector('.stage');
       const stageWidth = stage ? stage.clientWidth : window.innerWidth;
+      if (document.body.classList.contains('is-zen')) {
+        const w = Math.max(320, Math.floor(window.innerWidth));
+        const h = Math.max(240, Math.floor(window.innerHeight));
+        const maxPixels = this.mode === '3d' ? 1100000 : 1600000;
+        const scale = Math.min(1, Math.sqrt(maxPixels / (w * h)));
+        this.canvas.width  = Math.max(320, Math.floor(w * scale));
+        this.canvas.height = Math.max(240, Math.floor(h * scale));
+        this.camera.aspect = this.canvas.width / this.canvas.height;
+        return;
+      }
+      if (this.mode === '3d' && stage) {
+        this.canvas.width  = Math.max(320, Math.floor(stage.clientWidth));
+        this.canvas.height = Math.max(240, Math.floor(stage.clientHeight));
+        this.camera.aspect = this.canvas.width / this.canvas.height;
+        return;
+      }
       const s = Math.max(240, Math.min(stageWidth - 32, window.innerHeight - 64, 820));
       this.canvas.width  = s;
       this.canvas.height = s;
