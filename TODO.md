@@ -12,14 +12,21 @@
 
 ## Rendering / Analysis Features
 
-- [x] Add chaos metric modes for flip-time detection and Lyapunov-style divergence.
-- [x] Add a 1D transfer-function editor for color and opacity instead of only procedural sliders.
-- [x] Add timeline controls for pause, scrub, and playback speed through the Z history.
-- [x] Add slice-plane rendering with visible X/Y/Z planes and draggable cut handles.
-- [x] Add visual presets such as MRI, Mono Scan, Wave Shell, Motion Core, and Gap Isolate.
-- [x] Add camera bookmarks for saving and restoring useful 3D viewpoints.
-- [ ] Add WebM/GIF recording in addition to PNG export. Skipped for now because recording is not required.
-- [x] Add a data inspector that shows the sampled state vector under the cursor.
+- Add chaos metric modes for flip-time detection and Lyapunov-style divergence.
+- Add a 1D transfer-function editor for color and opacity instead of only procedural sliders.
+- Add timeline controls for pause, scrub, and playback speed through the Z history.
+- Add slice-plane rendering with visible X/Y/Z planes and draggable cut handles.
+- Add visual presets such as MRI, Mono Scan, Wave Shell, Motion Core, and Gap Isolate.
+- Add camera bookmarks for saving and restoring useful 3D viewpoints.
+- Add WebM/GIF recording in addition to PNG export. Skipped for now because recording is not required.
+- Add a data inspector that shows the sampled state vector under the cursor.
+- Add expanded shape formulas: Energy, Curl, Interference, Orbit Trap, Fold, Ridge, and Chaos Edge.
+- Add coordinate warps: Polar, Spiral, Twist, and State Warp.
+- Add iso-surface emphasis for thin shells, tunnels, and membranes.
+- Add formula mixing so two shape formulas can blend into new structures.
+- Add creative system variants: driven, damped, coupled-field, and multi-layer chaos dynamics. (implemented)
+- Add deterministic randomness controls for seed, random amount, and symmetry breaking. (implemented)
+- Add true configurable N-link pendulums after the creative system variants.
 
 ## UX Polish
 

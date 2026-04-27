@@ -18,10 +18,23 @@ struct SimParams {
   z_axis     : u32,
   z_value    : f32,
   pendulum_size : f32,
+  system_mode : u32,
+  random_seed : f32,
+  random_amount : f32,
+  symmetry_break : f32,
+  damping : f32,
+  drive : f32,
+  field_strength : f32,
+  _p0 : u32,
 }
 
 @group(0) @binding(0) var<storage, read_write> states : array<vec4f>;
 @group(0) @binding(1) var<uniform>             params : SimParams;
+
+fn hash21(p : vec2f) -> f32 {
+  let h = dot(p, vec2f(127.1, 311.7)) + params.random_seed * 19.19;
+  return fract(sin(h) * 43758.5453123);
+}
 
 // Double pendulum derivatives. pendulum_size scales gravity as g/L.
 fn deriv(s : vec4f) -> vec4f {
@@ -34,12 +47,28 @@ fn deriv(s : vec4f) -> vec4f {
   let w1  = c * (2.0*s.z - 3.0*cd*s.w);
   let w2  = c * (8.0*s.w - 3.0*cd*s.z);
   let eb  = w1 * w2 * sd;
-  return vec4f(
+  var out = vec4f(
     w1,
     w2,
     -0.5 * (3.0 * g * sin(s.x) + eb),
     -0.5 * (      g * sin(s.y) - eb)
   );
+  if params.system_mode == 1u {
+    out.z += params.drive * sin(s.y * 2.0 + s.x);
+    out.w += params.drive * cos(s.x * 2.0 - s.y);
+  } else if params.system_mode == 2u {
+    out.z -= params.damping * s.z;
+    out.w -= params.damping * s.w;
+  } else if params.system_mode == 3u {
+    let attract = vec2f(sin(s.y * 1.7), cos(s.x * 1.3));
+    out.z += params.field_strength * attract.x - params.damping * s.z;
+    out.w += params.field_strength * attract.y - params.damping * s.w;
+  } else if params.system_mode == 4u {
+    let layer = sin((s.x + s.y) * 3.0 + (s.z - s.w) * 2.0);
+    out.z += params.drive * layer + params.field_strength * sin(s.y * 5.0);
+    out.w -= params.drive * layer - params.field_strength * cos(s.x * 5.0);
+  }
+  return out;
 }
 
 fn rk4(s : vec4f, dt : f32) -> vec4f {
@@ -72,6 +101,19 @@ fn init_sim(@builtin(global_invocation_id) gid : vec3u) {
     0.0,
     0.0
   );
+  let jitter = (vec4f(
+    hash21(vec2f(fx, fy)),
+    hash21(vec2f(fy + 3.1, fx + 1.7)),
+    hash21(vec2f(fx + 9.2, fy + 4.4)),
+    hash21(vec2f(fy + 8.8, fx + 2.6))
+  ) - vec4f(0.5)) * params.random_amount;
+  s.x += jitter.x * 6.2831853;
+  s.y += jitter.y * 6.2831853;
+  s.z += jitter.z * 4.0;
+  s.w += jitter.w * 4.0;
+  let sym = (fx - 0.5) * (fy - 0.5);
+  s.x += params.symmetry_break * sym * 6.2831853;
+  s.y -= params.symmetry_break * sym * 6.2831853;
   switch params.z_axis {
     case 1u: { s.z = params.z_value; }
     case 2u: { s.w = params.z_value; }
@@ -212,8 +254,14 @@ struct RenderParams {
   analysis_mode : u32,
   opacity_power : f32,
   opacity_scale : f32,
-  _p0          : u32,
-  _p1          : u32,
+  formula_mode_b : u32,
+  warp_mode      : u32,
+  formula_mix    : f32,
+  iso_threshold  : f32,
+  iso_width      : f32,
+  _f0            : f32,
+  _p0            : u32,
+  _p1            : u32,
 }
 
 @group(0) @binding(0) var disp_tex : texture_2d<f32>;
@@ -246,8 +294,15 @@ fn source_value(s : vec4f) -> f32 {
   }
 }
 
-fn formula_value(s : vec4f, uv : vec2f) -> f32 {
-  switch rp.formula_mode {
+fn energy_value(s : vec4f) -> f32 {
+  let angles = length(s.rg - vec2f(0.5));
+  let motion = length(s.ba - vec2f(0.5));
+  return clamp(angles * 1.2 + motion * 1.6, 0.0, 1.0);
+}
+
+fn formula_by_mode(mode : u32, s : vec4f, uv : vec2f) -> f32 {
+  let c = uv - vec2f(0.5);
+  switch mode {
     case 1u: {
       return abs(s.r - s.g);
     }
@@ -258,10 +313,79 @@ fn formula_value(s : vec4f, uv : vec2f) -> f32 {
       let phase = (s.r - s.g + uv.x - uv.y) * 18.8495559 + (s.b - s.a) * 6.2831853;
       return 0.5 + 0.5 * sin(phase);
     }
+    case 4u: {
+      return energy_value(s);
+    }
+    case 5u: {
+      let curl = (s.b - 0.5) * (uv.y - 0.5) - (s.a - 0.5) * (uv.x - 0.5);
+      return clamp(abs(curl) * 5.0, 0.0, 1.0);
+    }
+    case 6u: {
+      let phase = dot(s, vec4f(7.0, -11.0, 13.0, -17.0)) + length(c) * 18.0;
+      return 0.5 + 0.5 * sin(phase * 3.14159265);
+    }
+    case 7u: {
+      let d1 = length(s.rg - vec2f(0.25, 0.75));
+      let d2 = length(s.ba - vec2f(0.7, 0.3));
+      return 1.0 - smoothstep(0.02, 0.42, min(d1, d2));
+    }
+    case 8u: {
+      let folded = abs(fract((uv + s.rg * 0.35) * 4.0) - 0.5) * 2.0;
+      return 1.0 - min(folded.x, folded.y);
+    }
+    case 9u: {
+      let v = source_value(s);
+      return 1.0 - smoothstep(0.0, 0.04, abs(fract(v * 12.0) - 0.5));
+    }
+    case 10u: {
+      return clamp(abs(s.r - s.g) * 0.7 + length(s.ba - vec2f(0.5)) * 1.1, 0.0, 1.0);
+    }
     default: {
       return source_value(s);
     }
   }
+}
+
+fn formula_value(s : vec4f, uv : vec2f) -> f32 {
+  let a = formula_by_mode(rp.formula_mode, s, uv);
+  let b = formula_by_mode(rp.formula_mode_b, s, uv);
+  return mix(a, b, rp.formula_mix);
+}
+
+fn warp_uv(uv : vec2f, s : vec4f) -> vec2f {
+  let c = uv - vec2f(0.5);
+  switch rp.warp_mode {
+    case 1u: {
+      let r = length(c);
+      let a = atan2(c.y, c.x);
+      return fract(vec2f(a / 6.2831853 + 0.5, r * 1.65));
+    }
+    case 2u: {
+      let r = length(c);
+      let a = atan2(c.y, c.x) + r * 7.0;
+      return clamp(vec2f(cos(a), sin(a)) * r + vec2f(0.5), vec2f(0.0), vec2f(1.0));
+    }
+    case 3u: {
+      let a = (s.r - s.g) * 3.14159265 + length(c) * 4.0;
+      let cs = cos(a);
+      let sn = sin(a);
+      return clamp(vec2f(c.x * cs - c.y * sn, c.x * sn + c.y * cs) + vec2f(0.5), vec2f(0.0), vec2f(1.0));
+    }
+    case 4u: {
+      let offset = (s.ba - vec2f(0.5)) * 0.28 + vec2f(sin(s.r * 12.0), cos(s.g * 12.0)) * 0.035;
+      return fract(uv + offset);
+    }
+    default: {
+      return uv;
+    }
+  }
+}
+
+fn iso_shape(val : f32) -> f32 {
+  if rp.iso_width <= 0.001 {
+    return val;
+  }
+  return 1.0 - smoothstep(0.0, rp.iso_width, abs(val - rp.iso_threshold));
 }
 
 fn isolate_signal(s : vec4f, val : f32) -> f32 {
@@ -300,9 +424,12 @@ fn vs_main(@builtin(vertex_index) vi : u32) -> VSOut {
 
 @fragment
 fn fs_main(in : VSOut) -> @location(0) vec4f {
-  let uv = vec2f(in.uv.x, 1.0 - in.uv.y);
+  let base_uv = vec2f(in.uv.x, 1.0 - in.uv.y);
+  let base_s  = textureSampleLevel(disp_tex, disp_smp, base_uv, 0.0);
+  let uv = warp_uv(base_uv, base_s);
   let s  = textureSampleLevel(disp_tex, disp_smp, uv, 0.0);
-  let val = formula_value(s, uv);
+  let raw_val = formula_value(s, uv);
+  let val = iso_shape(raw_val);
   let tf = textureSampleLevel(tf_tex, tf_smp, vec2f(clamp(val, 0.0, 1.0), 0.5), 0.0);
   let hue = fract(val * rp.hue_freq + rp.hue_offset);
   let gate = clean_gate(s, val);
@@ -351,8 +478,14 @@ struct RenderParams {
   render_flags  : u32,
   analysis_mode : u32,
   slice_axis    : u32,
-  _p0           : u32,
-  _p1           : u32,
+  formula_mode_b : u32,
+  warp_mode      : u32,
+  formula_mix    : f32,
+  iso_threshold  : f32,
+  iso_width      : f32,
+  _f0            : f32,
+  _p0            : u32,
+  _p1            : u32,
 }
 
 @group(0) @binding(0) var<uniform> cam     : Camera;
@@ -430,8 +563,15 @@ fn source_value(s : vec4f) -> f32 {
   }
 }
 
-fn formula_value(s : vec4f, uvw : vec3f) -> f32 {
-  switch rp.formula_mode {
+fn energy_value(s : vec4f) -> f32 {
+  let angles = length(s.rg - vec2f(0.5));
+  let motion = length(s.ba - vec2f(0.5));
+  return clamp(angles * 1.2 + motion * 1.6, 0.0, 1.0);
+}
+
+fn formula_by_mode(mode : u32, s : vec4f, uvw : vec3f) -> f32 {
+  let c = uvw - vec3f(0.5);
+  switch mode {
     case 1u: {
       return abs(s.r - s.g);
     }
@@ -442,10 +582,79 @@ fn formula_value(s : vec4f, uvw : vec3f) -> f32 {
       let phase = (s.r - s.g + uvw.x - uvw.y + uvw.z) * 18.8495559 + (s.b - s.a) * 6.2831853;
       return 0.5 + 0.5 * sin(phase);
     }
+    case 4u: {
+      return energy_value(s);
+    }
+    case 5u: {
+      let curl = (s.b - 0.5) * c.y - (s.a - 0.5) * c.x + (s.r - s.g) * c.z;
+      return clamp(abs(curl) * 4.0, 0.0, 1.0);
+    }
+    case 6u: {
+      let phase = dot(s, vec4f(7.0, -11.0, 13.0, -17.0)) + length(c) * 18.0 + uvw.z * 9.0;
+      return 0.5 + 0.5 * sin(phase * 3.14159265);
+    }
+    case 7u: {
+      let d1 = length(s.rg - vec2f(0.25, 0.75));
+      let d2 = length(s.ba - vec2f(0.7, 0.3));
+      return 1.0 - smoothstep(0.02, 0.42, min(d1, d2));
+    }
+    case 8u: {
+      let folded = abs(fract((uvw + vec3f(s.r, s.g, s.b) * 0.35) * 4.0) - 0.5) * 2.0;
+      return 1.0 - min(min(folded.x, folded.y), folded.z);
+    }
+    case 9u: {
+      let v = source_value(s);
+      return 1.0 - smoothstep(0.0, 0.04, abs(fract(v * 12.0 + uvw.z * 2.0) - 0.5));
+    }
+    case 10u: {
+      return clamp(abs(s.r - s.g) * 0.7 + length(s.ba - vec2f(0.5)) * 1.1, 0.0, 1.0);
+    }
     default: {
       return source_value(s);
     }
   }
+}
+
+fn formula_value(s : vec4f, uvw : vec3f) -> f32 {
+  let a = formula_by_mode(rp.formula_mode, s, uvw);
+  let b = formula_by_mode(rp.formula_mode_b, s, uvw);
+  return mix(a, b, rp.formula_mix);
+}
+
+fn warp_coords(uvw : vec3f, s : vec4f) -> vec3f {
+  let c = uvw - vec3f(0.5);
+  switch rp.warp_mode {
+    case 1u: {
+      let r = length(c.xy);
+      let a = atan2(c.y, c.x);
+      return vec3f(fract(a / 6.2831853 + 0.5), clamp(r * 1.65, 0.0, 1.0), uvw.z);
+    }
+    case 2u: {
+      let r = length(c.xy);
+      let a = atan2(c.y, c.x) + r * 7.0 + c.z * 3.0;
+      return clamp(vec3f(cos(a) * r + 0.5, sin(a) * r + 0.5, uvw.z), vec3f(0.0), vec3f(1.0));
+    }
+    case 3u: {
+      let a = (s.r - s.g) * 3.14159265 + length(c) * 4.0;
+      let cs = cos(a);
+      let sn = sin(a);
+      return clamp(vec3f(c.x * cs - c.y * sn, c.x * sn + c.y * cs, uvw.z + (s.b - 0.5) * 0.12), vec3f(-0.5), vec3f(0.5)) + vec3f(0.5);
+    }
+    case 4u: {
+      let offset = vec3f(s.b - 0.5, s.a - 0.5, s.r - s.g) * 0.22;
+      return fract(uvw + offset);
+    }
+    default: {
+      return uvw;
+    }
+  }
+}
+
+fn iso_shape(val : f32) -> f32 {
+  if rp.iso_width <= 0.001 {
+    return val;
+  }
+  return 1.0 - smoothstep(0.0, rp.iso_width, abs(val - rp.iso_threshold));
 }
 
 fn isolate_signal(s : vec4f, val : f32) -> f32 {
@@ -481,8 +690,15 @@ fn volume_color(uvw : vec3f) -> vec4f {
     z_r = fract(uvw.z + rp.ring_offset + 1.0);
   }
   let uvw_r = vec3f(uvw.x, uvw.y, z_r);
-  let s     = textureSampleLevel(vol_tex, vol_smp, uvw_r, 0.0);
-  let val   = formula_value(s, uvw);
+  let base_s = textureSampleLevel(vol_tex, vol_smp, uvw_r, 0.0);
+  let warped = warp_coords(uvw, base_s);
+  var wz = warped.z;
+  if rp.z_mode == 0u {
+    wz = fract(warped.z + rp.ring_offset + 1.0);
+  }
+  let s     = textureSampleLevel(vol_tex, vol_smp, vec3f(warped.x, warped.y, wz), 0.0);
+  let raw_val = formula_value(s, warped);
+  let val   = iso_shape(raw_val);
   let tf    = textureSampleLevel(tf_tex, tf_smp, vec2f(clamp(val, 0.0, 1.0), 0.5), 0.0);
 
   let hue       = fract(val * rp.hue_freq + rp.hue_offset);

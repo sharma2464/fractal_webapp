@@ -161,6 +161,13 @@ class PendulumViz {
       th1Range:   2 * Math.PI,
       th2Range:   2 * Math.PI,
       pendulumSize: 1.0,
+      systemMode: 0,
+      randomSeed: 1.0,
+      randomAmount: 0.0,
+      symmetryBreak: 0.0,
+      damping: 0.0,
+      drive: 0.0,
+      fieldStrength: 0.0,
       channel:    0,
       density:    3.0,
       brightness: 1.2,
@@ -176,6 +183,9 @@ class PendulumViz {
       hueOffset:  0.0,
       hueFrequency: 1.0,
       formulaMode: 0,
+      formulaModeB: 3,
+      formulaMix: 0.0,
+      warpMode: 0,
       colorMode:   0,
       invertClean: false,
       invertContrast: false,
@@ -194,6 +204,8 @@ class PendulumViz {
       timelineFreeze: false,
       sliceAxis: 2,
       dragSlice: false,
+      isoThreshold: 0.5,
+      isoWidth: 0.0,
     };
   }
 
@@ -258,9 +270,9 @@ class PendulumViz {
       usage: GPUBufferUsage.STORAGE,
     });
 
-    // SimParams uniform (48 bytes)
+    // SimParams uniform (80 bytes)
     this.simParamsBuf = dev.createBuffer({
-      size:  48,
+      size:  80,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
 
@@ -278,13 +290,13 @@ class PendulumViz {
 
     // RenderParams uniform (64 bytes)
     this.renderParamsBuf = dev.createBuffer({
-      size:  80,
+      size:  112,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
 
     // 2D RenderParams uniform (32 bytes)
     this.render2dParamsBuf = dev.createBuffer({
-      size:  48,
+      size:  80,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
 
@@ -481,10 +493,12 @@ class PendulumViz {
     const key = [
       p.dt, steps, this.simW, this.simH, p.th1Center, p.th2Center,
       p.th1Range, p.th2Range, p.timeOffset, zAxis, zValue, p.pendulumSize,
+      p.systemMode, p.randomSeed, p.randomAmount, p.symmetryBreak,
+      p.damping, p.drive, p.fieldStrength,
     ].join('|');
     if (!force && this.uniformCache.sim === key) return;
     this.uniformCache.sim = key;
-    const buf = new ArrayBuffer(48);
+    const buf = new ArrayBuffer(80);
     const v   = new DataView(buf);
     v.setFloat32(0,  p.dt,        true);
     v.setUint32 (4,  steps,       true);
@@ -498,6 +512,14 @@ class PendulumViz {
     v.setUint32 (36, zAxis,       true);
     v.setFloat32(40, zValue,      true);
     v.setFloat32(44, p.pendulumSize, true);
+    v.setUint32 (48, p.systemMode, true);
+    v.setFloat32(52, p.randomSeed, true);
+    v.setFloat32(56, p.randomAmount, true);
+    v.setFloat32(60, p.symmetryBreak, true);
+    v.setFloat32(64, p.damping, true);
+    v.setFloat32(68, p.drive, true);
+    v.setFloat32(72, p.fieldStrength, true);
+    v.setUint32 (76, 0, true);
     this.device.queue.writeBuffer(this.simParamsBuf, 0, buf);
   }
 
@@ -559,17 +581,19 @@ class PendulumViz {
       p.cutX, p.cutY, p.cutZ, ringOffset, this.volD, p.density, p.brightness,
       p.channel, this.zMode, p.opacityPower, p.opacityScale, p.hueOffset,
       p.hueFrequency, p.formulaMode, p.noiseFade, p.zScale, renderFlags,
-      p.analysisMode, p.sliceAxis,
+      p.analysisMode, p.sliceAxis, p.formulaModeB, p.warpMode, p.formulaMix,
+      p.isoThreshold, p.isoWidth,
     ].join('|');
     const render2dKey = [
       p.channel, p.brightness, p.hueOffset, p.hueFrequency,
       p.formulaMode, p.noiseFade, renderFlags, p.analysisMode,
-      p.opacityPower, p.opacityScale,
+      p.opacityPower, p.opacityScale, p.formulaModeB, p.warpMode,
+      p.formulaMix, p.isoThreshold, p.isoWidth,
     ].join('|');
 
     if (force || this.uniformCache.render3d !== render3dKey) {
       this.uniformCache.render3d = render3dKey;
-      const buf = new ArrayBuffer(80);
+      const buf = new ArrayBuffer(112);
       const v   = new DataView(buf);
       v.setFloat32(0,  p.cutX,                          true);
       v.setFloat32(4,  p.cutY,                          true);
@@ -589,14 +613,22 @@ class PendulumViz {
       v.setUint32 (60, renderFlags,                     true);
       v.setUint32 (64, p.analysisMode,                  true);
       v.setUint32 (68, p.sliceAxis,                     true);
-      v.setUint32 (72, 0,                               true);
-      v.setUint32 (76, 0,                               true);
+      v.setUint32 (72, p.formulaModeB,                  true);
+      v.setUint32 (76, p.warpMode,                      true);
+      v.setFloat32(80, p.formulaMix,                    true);
+      v.setFloat32(84, p.isoThreshold,                  true);
+      v.setFloat32(88, p.isoWidth,                      true);
+      v.setFloat32(92, 0,                               true);
+      v.setUint32 (96, 0,                               true);
+      v.setUint32 (100, 0,                              true);
+      v.setUint32 (104, 0,                              true);
+      v.setUint32 (108, 0,                              true);
       this.device.queue.writeBuffer(this.renderParamsBuf, 0, buf);
     }
 
     if (force || this.uniformCache.render2d !== render2dKey) {
       this.uniformCache.render2d = render2dKey;
-      const buf2 = new ArrayBuffer(48);
+      const buf2 = new ArrayBuffer(80);
       const v2   = new DataView(buf2);
       v2.setUint32(0, p.channel,    true);
       v2.setFloat32(4, p.brightness, true);
@@ -608,8 +640,16 @@ class PendulumViz {
       v2.setUint32(28, p.analysisMode, true);
       v2.setFloat32(32, p.opacityPower, true);
       v2.setFloat32(36, p.opacityScale, true);
-      v2.setUint32(40, 0, true);
-      v2.setUint32(44, 0, true);
+      v2.setUint32(40, p.formulaModeB, true);
+      v2.setUint32(44, p.warpMode, true);
+      v2.setFloat32(48, p.formulaMix, true);
+      v2.setFloat32(52, p.isoThreshold, true);
+      v2.setFloat32(56, p.isoWidth, true);
+      v2.setFloat32(60, 0, true);
+      v2.setUint32(64, 0, true);
+      v2.setUint32(68, 0, true);
+      v2.setUint32(72, 0, true);
+      v2.setUint32(76, 0, true);
       this.device.queue.writeBuffer(this.render2dParamsBuf, 0, buf2);
     }
   }
@@ -920,11 +960,11 @@ class PendulumViz {
 
   _applyPreset(name) {
     const presets = {
-      mri:    { formulaMode: 0, colorMode: 1, useTransfer: true, tfLow: '#000000', tfHigh: '#ffffff', tfAlpha: 0.75, opacityPower: 1.8, opacityScale: 0.18, density: 4.5, noiseFade: 0.2 },
-      mono:   { formulaMode: 0, colorMode: 1, useTransfer: false, opacityPower: 1.2, opacityScale: 0.2, density: 3.2, noiseFade: 0.0, invertOpacity: false },
-      wave:   { formulaMode: 3, colorMode: 0, useTransfer: true, tfLow: '#050617', tfHigh: '#66e4ff', tfAlpha: 0.55, opacityPower: 2.0, opacityScale: 0.16, density: 5.2, noiseFade: 0.55, hueFrequency: 2.2 },
-      motion: { formulaMode: 2, colorMode: 0, useTransfer: false, opacityPower: 3.0, opacityScale: 0.14, density: 4.0, noiseFade: 0.4, hueOffset: 0.62 },
-      gap:    { formulaMode: 1, colorMode: 0, useTransfer: true, tfLow: '#09020f', tfHigh: '#ffcc66', tfAlpha: 0.65, opacityPower: 2.4, opacityScale: 0.18, density: 4.8, noiseFade: 0.7 },
+      mri:    { formulaMode: 4, formulaModeB: 9, formulaMix: 0.25, warpMode: 0, isoWidth: 0.08, colorMode: 1, useTransfer: true, tfLow: '#000000', tfHigh: '#ffffff', tfAlpha: 0.75, opacityPower: 1.8, opacityScale: 0.18, density: 4.5, noiseFade: 0.2 },
+      mono:   { formulaMode: 9, formulaModeB: 0, formulaMix: 0.0, warpMode: 0, isoWidth: 0.04, colorMode: 1, useTransfer: false, opacityPower: 1.2, opacityScale: 0.2, density: 3.2, noiseFade: 0.0, invertOpacity: false },
+      wave:   { formulaMode: 3, formulaModeB: 6, formulaMix: 0.45, warpMode: 2, isoWidth: 0.06, colorMode: 0, useTransfer: true, tfLow: '#050617', tfHigh: '#66e4ff', tfAlpha: 0.55, opacityPower: 2.0, opacityScale: 0.16, density: 5.2, noiseFade: 0.55, hueFrequency: 2.2 },
+      motion: { formulaMode: 2, formulaModeB: 5, formulaMix: 0.35, warpMode: 3, isoWidth: 0.0, colorMode: 0, useTransfer: false, opacityPower: 3.0, opacityScale: 0.14, density: 4.0, noiseFade: 0.4, hueOffset: 0.62 },
+      gap:    { formulaMode: 1, formulaModeB: 7, formulaMix: 0.4, warpMode: 4, isoWidth: 0.05, colorMode: 0, useTransfer: true, tfLow: '#09020f', tfHigh: '#ffcc66', tfAlpha: 0.65, opacityPower: 2.4, opacityScale: 0.18, density: 4.8, noiseFade: 0.7 },
     };
     const preset = presets[name];
     if (!preset) return;
@@ -937,6 +977,11 @@ class PendulumViz {
     const p = this.params;
     const values = {
       'formula-mode': p.formulaMode,
+      'formula-mode-b': p.formulaModeB,
+      'formula-mix': p.formulaMix,
+      'warp-mode': p.warpMode,
+      'iso-threshold': p.isoThreshold,
+      'iso-width': p.isoWidth,
       'color-mode': p.colorMode,
       'tf-enabled': p.useTransfer ? 1 : 0,
       'tf-low': p.tfLow,
@@ -1153,6 +1198,12 @@ class PendulumViz {
     bind('th2-range',  'th2Range',   v => v * Math.PI / 180, v => `±${Math.round(v/2)}°`, queueLiveReset);
     bind('time-offset','timeOffset', v => parseFloat(v),     v => `${parseFloat(v).toFixed(1)}s`, queueLiveReset);
     bindNumber('pendulum-size', 'pendulumSize', v => Math.max(0.1, parseFloat(v) || 1));
+    bindNumber('random-seed', 'randomSeed', v => Math.max(0, parseFloat(v) || 0), queueLiveReset);
+    bind('random-amount', 'randomAmount', v => parseFloat(v), v => `${Math.round(parseFloat(v) * 100)}%`, queueLiveReset);
+    bind('symmetry-break', 'symmetryBreak', v => parseFloat(v), v => `${Math.round(parseFloat(v) * 100)}%`, queueLiveReset);
+    bind('damping', 'damping', v => parseFloat(v), v => parseFloat(v).toFixed(2));
+    bind('drive', 'drive', v => parseFloat(v), v => parseFloat(v).toFixed(2));
+    bind('field-strength', 'fieldStrength', v => parseFloat(v), v => parseFloat(v).toFixed(2));
     bind('density',    'density',    v => parseFloat(v),     v => parseFloat(v).toFixed(1));
     bind('brightness', 'brightness', v => parseFloat(v),     v => parseFloat(v).toFixed(1));
     bind('cut-x',      'cutX',       v => parseFloat(v),     v => `${Math.round(v*100)}%`);
@@ -1169,10 +1220,16 @@ class PendulumViz {
     bind('hue-offset', 'hueOffset', v => parseFloat(v), v => parseFloat(v).toFixed(2));
     bind('hue-frequency', 'hueFrequency', v => parseFloat(v), v => `${parseFloat(v).toFixed(2)}×`);
     bind('noise-fade', 'noiseFade', v => parseFloat(v), v => `${Math.round(parseFloat(v) * 100)}%`);
+    bind('formula-mix', 'formulaMix', v => parseFloat(v), v => `${Math.round(parseFloat(v) * 100)}%`);
+    bind('iso-threshold', 'isoThreshold', v => parseFloat(v), v => `${Math.round(parseFloat(v) * 100)}%`);
+    bind('iso-width', 'isoWidth', v => parseFloat(v), v => parseFloat(v) <= 0 ? 'Off' : parseFloat(v).toFixed(3));
     bindNumber('z-scale', 'zScale', v => Math.max(0.25, parseFloat(v) || 1));
     bind('tf-alpha', 'tfAlpha', v => parseFloat(v), v => parseFloat(v).toFixed(2), () => this._uploadTransferTexture());
     bind('timeline-position', 'timelineOffset', v => parseFloat(v), v => `${Math.round(parseFloat(v) * 100)}%`);
     bind('timeline-speed', 'timelineSpeed', v => parseFloat(v), v => `${parseFloat(v).toFixed(2)}×`);
+    document.getElementById('system-mode').addEventListener('change', e => {
+      p.systemMode = parseInt(e.target.value);
+    });
     document.getElementById('analysis-mode').addEventListener('change', e => {
       p.analysisMode = parseInt(e.target.value);
       if (p.analysisMode !== 0) p.channel = 0;
@@ -1219,6 +1276,12 @@ class PendulumViz {
     });
     document.getElementById('formula-mode').addEventListener('change', e => {
       p.formulaMode = parseInt(e.target.value);
+    });
+    document.getElementById('formula-mode-b').addEventListener('change', e => {
+      p.formulaModeB = parseInt(e.target.value);
+    });
+    document.getElementById('warp-mode').addEventListener('change', e => {
+      p.warpMode = parseInt(e.target.value);
     });
     document.getElementById('color-mode').addEventListener('change', e => {
       p.colorMode = parseInt(e.target.value);
