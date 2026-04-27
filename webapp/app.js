@@ -95,17 +95,36 @@ class OrbitCamera {
     this.radius   = 2.0;
     this.fov      = 60 * Math.PI / 180;
     this.aspect   = 1;
+    this.target   = [0, 0, 0];
   }
   position() {
     const ce = Math.cos(this.elevation), se = Math.sin(this.elevation);
     const ca = Math.cos(this.azimuth),   sa = Math.sin(this.azimuth);
-    return [this.radius*ce*sa, this.radius*se, this.radius*ce*ca];
+    return [
+      this.target[0] + this.radius*ce*sa,
+      this.target[1] + this.radius*se,
+      this.target[2] + this.radius*ce*ca,
+    ];
   }
   invViewProj() {
     const pos  = this.position();
-    const view = mat4LookAt(pos, [0,0,0], [0,1,0]);
+    const view = mat4LookAt(pos, this.target, [0,1,0]);
     const proj = mat4Perspective(this.fov, this.aspect, 0.01, 100);
     return mat4Inv(mat4Mul(proj, view));
+  }
+  pan(dx, dy) {
+    const pos = this.position();
+    let fx = this.target[0] - pos[0], fy = this.target[1] - pos[1], fz = this.target[2] - pos[2];
+    let len = 1 / Math.hypot(fx, fy, fz);
+    fx *= len; fy *= len; fz *= len;
+    let rx = fy * 0 - fz * 1, ry = fz * 0 - fx * 0, rz = fx * 1 - fy * 0;
+    len = 1 / Math.hypot(rx, ry, rz);
+    rx *= len; ry *= len; rz *= len;
+    const ux = ry * fz - rz * fy, uy = rz * fx - rx * fz, uz = rx * fy - ry * fx;
+    const s = this.radius * 0.0015;
+    this.target[0] += (-dx * rx + dy * ux) * s;
+    this.target[1] += (-dx * ry + dy * uy) * s;
+    this.target[2] += (-dx * rz + dy * uz) * s;
   }
 }
 
@@ -134,6 +153,7 @@ class PendulumViz {
       th2Center:  0.0,
       th1Range:   2 * Math.PI,
       th2Range:   2 * Math.PI,
+      pendulumSize: 1.0,
       channel:    0,
       density:    3.0,
       brightness: 1.2,
@@ -149,6 +169,9 @@ class PendulumViz {
       hueOffset:  0.0,
       hueFrequency: 1.0,
       formulaMode: 0,
+      colorMode:   0,
+      noiseFade:  0.0,
+      zScale:     1.0,
     };
   }
 
@@ -390,7 +413,7 @@ class PendulumViz {
     v.setFloat32(32, p.timeOffset,true);
     v.setUint32 (36, zAxis,       true);
     v.setFloat32(40, zValue,      true);
-    v.setUint32 (44, 0,           true);
+    v.setFloat32(44, p.pendulumSize, true);
     this.device.queue.writeBuffer(this.simParamsBuf, 0, buf);
   }
 
@@ -442,9 +465,9 @@ class PendulumViz {
     v.setFloat32(40, p.hueOffset,                     true);
     v.setFloat32(44, p.hueFrequency,                  true);
     v.setUint32 (48, p.formulaMode,                   true);
-    v.setUint32 (52, 0,                               true);
-    v.setUint32 (56, 0,                               true);
-    v.setUint32 (60, 0,                               true);
+    v.setFloat32(52, p.noiseFade,                     true);
+    v.setFloat32(56, p.zScale,                        true);
+    v.setUint32 (60, p.colorMode,                     true);
     this.device.queue.writeBuffer(this.renderParamsBuf, 0, buf);
 
     const buf2 = new ArrayBuffer(32);
@@ -454,8 +477,8 @@ class PendulumViz {
     v2.setFloat32(8, p.hueOffset, true);
     v2.setFloat32(12, p.hueFrequency, true);
     v2.setUint32(16, p.formulaMode, true);
-    v2.setUint32(20, 0, true);
-    v2.setUint32(24, 0, true);
+    v2.setFloat32(20, p.noiseFade, true);
+    v2.setUint32(24, p.colorMode, true);
     v2.setUint32(28, 0, true);
     this.device.queue.writeBuffer(this.render2dParamsBuf, 0, buf2);
   }
@@ -683,21 +706,26 @@ class PendulumViz {
   // ── Camera orbit ────────────────────────────────────────────────────────────
   _setupCamera() {
     const canvas = this.canvas;
-    let drag = false, lastX = 0, lastY = 0;
+    let drag = false, pan = false, lastX = 0, lastY = 0;
 
     canvas.addEventListener('mousedown', e => {
       if (this.mode !== '3d') return;
-      drag = true; lastX = e.clientX; lastY = e.clientY;
+      drag = true; pan = e.button === 2 || e.shiftKey; lastX = e.clientX; lastY = e.clientY;
     });
+    canvas.addEventListener('contextmenu', e => e.preventDefault());
     window.addEventListener('mousemove', e => {
       if (!drag) return;
       const dx = e.clientX - lastX, dy = e.clientY - lastY;
       lastX = e.clientX; lastY = e.clientY;
-      this.camera.azimuth   -= dx * 0.005;
-      this.camera.elevation  = Math.max(-1.4, Math.min(1.4,
-        this.camera.elevation + dy * 0.005));
+      if (pan || e.shiftKey) {
+        this.camera.pan(dx, dy);
+      } else {
+        this.camera.azimuth   -= dx * 0.005;
+        this.camera.elevation  = Math.max(-1.4, Math.min(1.4,
+          this.camera.elevation + dy * 0.005));
+      }
     });
-    window.addEventListener('mouseup', () => { drag = false; });
+    window.addEventListener('mouseup', () => { drag = false; pan = false; });
     canvas.addEventListener('wheel', e => {
       if (this.mode !== '3d') return;
       this.camera.radius = Math.max(0.8, Math.min(5,
@@ -708,7 +736,7 @@ class PendulumViz {
     let lastTouchDist = 0;
     canvas.addEventListener('touchstart', e => {
       if (this.mode !== '3d') return;
-      if (e.touches.length === 1) { drag = true; lastX = e.touches[0].clientX; lastY = e.touches[0].clientY; }
+      if (e.touches.length === 1) { drag = true; pan = false; lastX = e.touches[0].clientX; lastY = e.touches[0].clientY; }
       if (e.touches.length === 2) lastTouchDist = Math.hypot(e.touches[0].clientX-e.touches[1].clientX, e.touches[0].clientY-e.touches[1].clientY);
     }, { passive: true });
     canvas.addEventListener('touchmove', e => {
@@ -725,7 +753,7 @@ class PendulumViz {
         lastTouchDist = d;
       }
     }, { passive: true });
-    canvas.addEventListener('touchend', () => { drag = false; }, { passive: true });
+    canvas.addEventListener('touchend', () => { drag = false; pan = false; }, { passive: true });
   }
 
   // ── UI Bindings ─────────────────────────────────────────────────────────────
@@ -767,6 +795,14 @@ class PendulumViz {
       });
       if (lbl) lbl.textContent = display(el.value);
     };
+    const bindNumber = (id, key, transform, afterInput = null) => {
+      const el = document.getElementById(id);
+      el.addEventListener('input', () => {
+        p[key] = transform(el.value);
+        if (afterInput) afterInput();
+      });
+      p[key] = transform(el.value);
+    };
 
     bind('speed',      'steps',      v => {
       const scale = parseFloat(v);
@@ -776,6 +812,7 @@ class PendulumViz {
     bind('th1-range',  'th1Range',   v => v * Math.PI / 180, v => `±${Math.round(v/2)}°`, queueLiveReset);
     bind('th2-range',  'th2Range',   v => v * Math.PI / 180, v => `±${Math.round(v/2)}°`, queueLiveReset);
     bind('time-offset','timeOffset', v => parseFloat(v),     v => `${parseFloat(v).toFixed(1)}s`, queueLiveReset);
+    bindNumber('pendulum-size', 'pendulumSize', v => Math.max(0.1, parseFloat(v) || 1));
     bind('density',    'density',    v => parseFloat(v),     v => parseFloat(v).toFixed(1));
     bind('brightness', 'brightness', v => parseFloat(v),     v => parseFloat(v).toFixed(1));
     bind('cut-x',      'cutX',       v => parseFloat(v),     v => `${Math.round(v*100)}%`);
@@ -791,8 +828,13 @@ class PendulumViz {
     bind('opacity-scale', 'opacityScale', v => parseFloat(v), v => parseFloat(v).toFixed(2));
     bind('hue-offset', 'hueOffset', v => parseFloat(v), v => parseFloat(v).toFixed(2));
     bind('hue-frequency', 'hueFrequency', v => parseFloat(v), v => `${parseFloat(v).toFixed(2)}×`);
+    bind('noise-fade', 'noiseFade', v => parseFloat(v), v => `${Math.round(parseFloat(v) * 100)}%`);
+    bindNumber('z-scale', 'zScale', v => Math.max(0.25, parseFloat(v) || 1));
     document.getElementById('formula-mode').addEventListener('change', e => {
       p.formulaMode = parseInt(e.target.value);
+    });
+    document.getElementById('color-mode').addEventListener('change', e => {
+      p.colorMode = parseInt(e.target.value);
     });
 
     document.getElementById('sim-quality').addEventListener('change', e => {

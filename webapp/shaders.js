@@ -17,14 +17,15 @@ struct SimParams {
   time_offset_range : f32,
   z_axis     : u32,
   z_value    : f32,
-  _pad       : u32,
+  pendulum_size : f32,
 }
 
 @group(0) @binding(0) var<storage, read_write> states : array<vec4f>;
 @group(0) @binding(1) var<uniform>             params : SimParams;
 
-// Double pendulum derivatives (M=L=1, g=9.8)
+// Double pendulum derivatives. pendulum_size scales gravity as g/L.
 fn deriv(s : vec4f) -> vec4f {
+  let g   = 9.8 / max(params.pendulum_size, 0.01);
   let d   = s.x - s.y;
   let cd  = cos(d);
   let sd  = sin(d);
@@ -36,8 +37,8 @@ fn deriv(s : vec4f) -> vec4f {
   return vec4f(
     w1,
     w2,
-    -0.5 * (3.0 * 9.8 * sin(s.x) + eb),
-    -0.5 * (      9.8 * sin(s.y) - eb)
+    -0.5 * (3.0 * g * sin(s.x) + eb),
+    -0.5 * (      g * sin(s.y) - eb)
   );
 }
 
@@ -168,8 +169,8 @@ struct RenderParams {
   hue_offset : f32,
   hue_freq   : f32,
   formula_mode : u32,
-  _p0          : u32,
-  _p1          : u32,
+  noise_fade   : f32,
+  color_mode   : u32,
   _p2          : u32,
 }
 
@@ -216,6 +217,20 @@ fn formula_value(s : vec4f, uv : vec2f) -> f32 {
   }
 }
 
+fn isolate_signal(s : vec4f, val : f32) -> f32 {
+  switch rp.formula_mode {
+    case 1u: { return val; }
+    case 2u: { return val; }
+    case 3u: { return abs(val - 0.5) * 2.0; }
+    default: { return abs(source_value(s) - 0.5) * 2.0; }
+  }
+}
+
+fn clean_gate(s : vec4f, val : f32) -> f32 {
+  let signal = isolate_signal(s, val);
+  return mix(1.0, smoothstep(0.18, 0.75, signal), rp.noise_fade);
+}
+
 @vertex
 fn vs_main(@builtin(vertex_index) vi : u32) -> VSOut {
   var corners = array<vec2f, 4>(vec2f(-1,-1), vec2f(1,-1), vec2f(-1,1), vec2f(1,1));
@@ -230,7 +245,12 @@ fn fs_main(in : VSOut) -> @location(0) vec4f {
   let s  = textureSampleLevel(disp_tex, disp_smp, uv, 0.0);
   let val = formula_value(s, uv);
   let hue = fract(val * rp.hue_freq + rp.hue_offset);
-  return vec4f(hue2rgb(hue) * rp.brightness, 1.0);
+  let gate = clean_gate(s, val);
+  var rgb = hue2rgb(hue) * rp.brightness;
+  if rp.color_mode == 1u {
+    rgb = vec3f(clamp(val * rp.brightness, 0.0, 1.0));
+  }
+  return vec4f(mix(vec3f(0.04, 0.04, 0.08), rgb, gate), 1.0);
 }
 `;
 
@@ -255,9 +275,9 @@ struct RenderParams {
   hue_offset    : f32,
   hue_freq      : f32,
   formula_mode  : u32,
-  _pad0         : u32,
-  _pad1         : u32,
-  _pad2         : u32,
+  noise_fade    : f32,
+  z_scale       : f32,
+  color_mode    : u32,
 }
 
 @group(0) @binding(0) var<uniform> cam     : Camera;
@@ -287,9 +307,10 @@ fn hue2rgb(h : f32) -> vec3f {
 
 // AABB intersection for unit cube centered at origin
 fn ray_aabb(ro : vec3f, rd : vec3f) -> vec2f {
+  let half_box = vec3f(0.5, 0.5, 0.5 * max(rp.z_scale, 0.01));
   let inv  = 1.0 / rd;
-  let t0   = (-0.5 - ro) * inv;
-  let t1   = ( 0.5 - ro) * inv;
+  let t0   = (-half_box - ro) * inv;
+  let t1   = ( half_box - ro) * inv;
   let tmin = max(max(min(t0.x, t1.x), min(t0.y, t1.y)), min(t0.z, t1.z));
   let tmax = min(min(max(t0.x, t1.x), max(t0.y, t1.y)), max(t0.z, t1.z));
   return vec2f(tmin, tmax);
@@ -344,6 +365,20 @@ fn formula_value(s : vec4f, uvw : vec3f) -> f32 {
   }
 }
 
+fn isolate_signal(s : vec4f, val : f32) -> f32 {
+  switch rp.formula_mode {
+    case 1u: { return val; }
+    case 2u: { return val; }
+    case 3u: { return abs(val - 0.5) * 2.0; }
+    default: { return abs(source_value(s) - 0.5) * 2.0; }
+  }
+}
+
+fn clean_gate(s : vec4f, val : f32) -> f32 {
+  let signal = isolate_signal(s, val);
+  return mix(1.0, smoothstep(0.18, 0.75, signal), rp.noise_fade);
+}
+
 fn volume_color(uvw : vec3f) -> vec4f {
   // Remap only live time history; baked parameter sweeps use Z directly.
   var z_r = uvw.z;
@@ -355,10 +390,13 @@ fn volume_color(uvw : vec3f) -> vec4f {
   let val   = formula_value(s, uvw);
 
   let hue       = fract(val * rp.hue_freq + rp.hue_offset);
-  let color     = hue2rgb(hue);
+  var color     = hue2rgb(hue);
+  if rp.color_mode == 1u {
+    color = vec3f(1.0);
+  }
   // Opacity: sharp where state deviates from mid-point (chaotic) → MRI effect
   let deviation = abs(val - 0.5) * 2.0;
-  let alpha     = clamp(pow(deviation, rp.opacity_power) * rp.density * rp.opacity_scale, 0.0, 1.0);
+  let alpha     = clamp(pow(deviation, rp.opacity_power) * rp.density * rp.opacity_scale * clean_gate(s, val), 0.0, 1.0);
   return vec4f(color * rp.brightness, alpha);
 }
 
@@ -386,7 +424,7 @@ fn fs_main(in : VSOut) -> @location(0) vec4f {
   for (var i = 0; i < N; i++) {
     let t   = t_start + (f32(i) + 0.5) * step;
     let p   = ro + rd * t;
-    let uvw = p + 0.5; // [-0.5,0.5] → [0,1]
+    let uvw = vec3f(p.x + 0.5, p.y + 0.5, p.z / max(rp.z_scale, 0.01) + 0.5);
 
     // Cross-section clipping: only render inside the cut box
     if !inside_cut_box(uvw) { continue; }
@@ -400,8 +438,9 @@ fn fs_main(in : VSOut) -> @location(0) vec4f {
   }
 
   // Subtle cross-section plane glow at actual intersections with the clipped box.
-  let ro_uvw   = ro + 0.5;
-  let rd_uvw   = rd;
+  let z_scale  = max(rp.z_scale, 0.01);
+  let ro_uvw   = vec3f(ro.x + 0.5, ro.y + 0.5, ro.z / z_scale + 0.5);
+  let rd_uvw   = vec3f(rd.x, rd.y, rd.z / z_scale);
   let edge_glow =
     cut_plane_hit_glow(ro_uvw, rd_uvw, 0u, rp.cut_x, t_start, t_end) +
     cut_plane_hit_glow(ro_uvw, rd_uvw, 1u, rp.cut_y, t_start, t_end) +

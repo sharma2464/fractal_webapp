@@ -40,7 +40,7 @@ dp₁/dt = −½·(3g·sin(θ₁) + L·(dθ₁/dt)·(dθ₂/dt)·sin(δ))
 dp₂/dt = −½·(g·sin(θ₂)  − L·(dθ₁/dt)·(dθ₂/dt)·sin(δ))
 ```
 
-Integrated with **4th-order Runge-Kutta (RK4)**, `dt = 1/60`, variable sub-steps per frame.
+Integrated with **4th-order Runge-Kutta (RK4)**, base `dt = 1/60`, variable sub-steps per frame. The UI `Size` number field controls the physical pendulum length scale `L`; larger values slow gravity-driven motion as `g/L`.
 
 Source of truth: `swaptube/src/Host_Device_Shared/PendulumHelpers.h` (C++ original).  
 GPU port: `webapp/shaders.js` → `SIMULATE_WGSL`.
@@ -95,7 +95,7 @@ Each voxel in both textures stores `[θ₁_norm, θ₂_norm, p₁_norm, p₂_nor
 
 Bindings (group 0):
 - `@binding(0)` — `storage read_write` — `array<vec4f>` state buffer
-- `@binding(1)` — `uniform` — `SimParams` (dt, steps, sim_w, sim_h, th1_center, th2_center, th1_range, th2_range, time_offset_range, z_axis, z_value)
+- `@binding(1)` — `uniform` — `SimParams` (dt, steps, sim_w, sim_h, th1_center, th2_center, th1_range, th2_range, time_offset_range, z_axis, z_value, pendulum_size)
 
 Entry points:
 - `init_sim` — maps grid UV to initial `[θ₁, θ₂, 0, 0]`, applies optional Z parameter, then pre-advances by `fx * time_offset_range`
@@ -118,7 +118,7 @@ Entry points:
 Bindings (group 0):
 - `@binding(0)` — `texture_2d<f32>` — dispTex
 - `@binding(1)` — `sampler`
-- `@binding(2)` — `uniform` — `RenderParams` (channel, brightness, hue_offset, hue_freq, formula_mode)
+- `@binding(2)` — `uniform` — `RenderParams` (channel, brightness, hue_offset, hue_freq, formula_mode, noise_fade, color_mode)
 
 Fragment: samples dispTex → evaluates selected Shape formula (`Source`, `Gap`, `Motion`, `Wave`) → `hue2rgb()` → outputs colour.
 
@@ -126,18 +126,19 @@ Fragment: samples dispTex → evaluates selected Shape formula (`Source`, `Gap`,
 
 Bindings (group 0):
 - `@binding(0)` — `uniform` — `Camera` (inv_view_proj mat4, position vec3)
-- `@binding(1)` — `uniform` — `RenderParams` (cut_x, cut_y, cut_z, ring_offset, density, brightness, channel, z_mode, opacity_power, opacity_scale, hue_offset, hue_freq, formula_mode)
+- `@binding(1)` — `uniform` — `RenderParams` (cut_x, cut_y, cut_z, ring_offset, density, brightness, channel, z_mode, opacity_power, opacity_scale, hue_offset, hue_freq, formula_mode, noise_fade, z_scale, color_mode)
 - `@binding(2)` — `texture_3d<f32>` — volTex
 - `@binding(3)` — `sampler`
 
 Fragment:
 1. Reconstructs world-space ray from NDC + inverse view-projection
-2. AABB intersection with unit cube `[−0.5, 0.5]³`
+2. AABB intersection with a box `[−0.5, 0.5] × [−0.5, 0.5] × [−0.5*z_scale, 0.5*z_scale]`
 3. Marches 256 steps; at each step:
    - Skips sample if outside cut box (`uvw.x > cut_x` etc.)
    - Remaps Z for ring buffer when `z_mode = 0`; baked parameter volumes use Z directly
    - Reads `volTex` with trilinear filtering
    - Evaluates Shape formula (`Source`, `Gap`, `Motion`, `Wave`)
+   - Applies Clean/noise fade gate to reduce weak low-signal samples
    - Transfer function: `opacity = pow(|val − 0.5| × 2, opacity_power) × density × opacity_scale`
    - Front-to-back alpha compositing
 4. Adds subtle edge glow only at real cut-plane intersections
@@ -162,7 +163,7 @@ All values little-endian `f32`/`u32`. Must be padded to 16-byte alignment.
 | 32 | f32 | time_offset_range |
 | 36 | u32 | z_axis (0=time, 1=p₁, 2=p₂, 3=θ₁ offset) |
 | 40 | f32 | z_value |
-| 44 | u32 | padding |
+| 44 | f32 | pendulum_size |
 
 ### `EncParams` (48 bytes)
 | Offset | Type | Field |
@@ -199,7 +200,9 @@ All values little-endian `f32`/`u32`. Must be padded to 16-byte alignment.
 | 40 | f32 | hue_offset |
 | 44 | f32 | hue_freq |
 | 48 | u32 | formula_mode (0=Source, 1=Gap, 2=Motion, 3=Wave) |
-| 52–60 | u32×3 | padding |
+| 52 | f32 | noise_fade |
+| 56 | f32 | z_scale |
+| 60 | u32 | color_mode (0=Hue, 1=B/W alpha) |
 
 ### `RenderParams` (32 bytes, 2D)
 | Offset | Type | Field |
@@ -209,7 +212,9 @@ All values little-endian `f32`/`u32`. Must be padded to 16-byte alignment.
 | 8 | f32 | hue_offset |
 | 12 | f32 | hue_freq |
 | 16 | u32 | formula_mode (0=Source, 1=Gap, 2=Motion, 3=Wave) |
-| 20–28 | u32×3 | padding |
+| 20 | f32 | noise_fade |
+| 24 | u32 | color_mode (0=Hue, 1=B/W alpha) |
+| 28 | u32 | padding |
 
 ---
 
@@ -219,6 +224,7 @@ Spherical-coordinate orbit camera:
 - `azimuth`, `elevation`, `radius` → Cartesian `position()`
 - `invViewProj()` = `inverse(perspective × lookAt)`
 - Mouse drag → update azimuth/elevation
+- Shift-drag or right-drag → pan camera target
 - Scroll wheel → update radius
 
 Pure JS mat4: `mat4Perspective`, `mat4LookAt`, `mat4Mul`, `mat4Inv` — all implemented inline in `app.js` (no external library).
@@ -230,14 +236,15 @@ Pure JS mat4: `mat4Perspective`, `mat4LookAt`, `mat4Mul`, `mat4Inv` — all impl
 - [x] WebGPU init with error message for unsupported browsers
 - [x] 1000×1000 pendulum simulation on GPU (RK4)
 - [x] Initial condition grid: X = θ₁ range, Y = θ₂ range
-- [x] 2D live view with channel selection, brightness, hue shift, and Shape formula selection
+- [x] 2D live view with channel selection, brightness, hue shift, Hue/B-W-alpha palette, Shape formula selection, and Clean/noise fade
 - [x] 3D volume ring-buffer with configurable Z depth (64/128/256/512 slices)
 - [x] Baked Z-parameter volume mode for p₁, p₂, and θ₁ offset
 - [x] Ray-march renderer with front-to-back compositing
 - [x] Cross-section cut sliders (X, Y, Z)
-- [x] Orbit camera (mouse + touch)
+- [x] Orbit camera (mouse + touch), wheel zoom, and shift/right-drag panning
 - [x] UI: compact collapsible left sidebar with generic labels and technical hover tooltips
-- [x] UI controls: speed down to 0.01×, live X/Y range reset, delay/time offset, density, brightness, channel, reset, pause, PNG export
+- [x] UI controls: speed down to 0.01×, live X/Y range reset, delay/time offset, physical pendulum Size, density, brightness, channel, Clean/noise fade, reset, pause, PNG export
+- [x] 3D physical box depth stretch via `Depth size` / `z_scale`
 - [x] Quality controls: simulation resolution (256²/512²/1000²), volume XY resolution (128²/192²/256²), Z depth
 
 ---
@@ -259,7 +266,7 @@ The MRI-like segmentation of chaotic vs stable regions currently relies on the s
 Option B is simpler to implement and more visually striking.
 
 ### 2. Transfer function editor (not yet implemented)
-Currently the transfer function is slider-controlled (`opacity_power`, `opacity_scale`, `hue_offset`, `hue_freq`) but still procedural. A proper volume renderer has a **1D transfer function texture** (256 entries, each `[R, G, B, A]`) that maps a scalar value to colour+opacity.
+Currently the transfer function is slider-controlled (`opacity_power`, `opacity_scale`, `hue_offset`, `hue_freq`, `noise_fade`) but still procedural. A proper volume renderer has a **1D transfer function texture** (256 entries, each `[R, G, B, A]`) that maps a scalar value to colour+opacity.
 
 Implementation:
 - Add a `tf_tex : texture_1d<f32>` binding to the 3D render shader
