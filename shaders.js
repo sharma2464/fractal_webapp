@@ -450,7 +450,8 @@ fn fs_main(in : VSOut) -> @location(0) vec4f {
 
   let t_start = max(tr.x, 0.0);
   let t_end   = tr.y;
-  let N       = 256;
+  let ray_len = t_end - t_start;
+  let N       = i32(clamp(ray_len * 192.0, 72.0, 256.0));
   let step    = (t_end - t_start) / f32(N);
 
   var acc_rgb   = vec3f(0.0);

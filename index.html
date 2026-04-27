@@ -427,6 +427,10 @@
       <option value="high" selected>256²</option>
     </select>
   </div>
+  <div class="check-row">
+    <input type="checkbox" id="auto-quality" checked>
+    <label for="auto-quality" title="Automatically steps down Points or Quality when sustained frame time is high.">Auto quality</label>
+  </div>
   <div class="ctrl only-3d">
     <label title="Z coordinate meaning: live ring-buffer time, or a baked sweep over an initial condition parameter.">Mode</label>
     <select id="z-axis">
@@ -535,7 +539,7 @@
 </main>
 </div>
 
-<script src="shaders.js?v=9"></script>
-<script src="app.js?v=9"></script>
+<script src="shaders.js?v=10"></script>
+<script src="app.js?v=10"></script>
 </body>
 </html>

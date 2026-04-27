@@ -3,12 +3,12 @@
 ## Optimization
 
 - Skip `encode_volume` while the app is in `2D` mode, because the 3D texture is not visible.
-- Add adaptive 3D ray-march quality: fewer samples when zoomed out, more samples when close.
+- Add adaptive 3D ray-march quality: fewer samples for shorter rays, more samples for deep volume paths.
 - Upload only dirty uniform buffers instead of writing all uniforms every frame.
 - Spread Z-volume baking across animation frames so the UI stays responsive during builds.
 - Add an automatic quality mode that lowers simulation or volume resolution when frame time is high.
 - Cache bind group views and avoid recreating GPU resources unless resolution or texture shape changes.
-- Profile shader cost for `Shape`, `Clean`, and invert modes, then simplify hot WGSL branches if needed.
+- Profile shader cost for `Shape`, `Clean`, and invert modes during deeper performance tuning.
 
 ## Rendering / Analysis Features
 
