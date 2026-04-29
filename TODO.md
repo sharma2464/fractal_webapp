@@ -35,3 +35,29 @@
 - Add inline descriptions or a compact help popover for advanced controls.
 - Persist UI settings in `localStorage` so reloads keep the current setup.
 - Add a first-run preset that makes the 3D volume immediately visible without waiting for history to fill.
+
+## Organic motion & rendering
+
+Goal: make the visualization feel more “alive” and less like sharp mathematical contours, without abandoning the GPU physics simulation core.
+
+- Add optional temporal smoothing for encoded scalars (EMA / gentle blur) so patterns evolve smoothly frame-to-frame.
+- Add Z-history temporal blur in time mode (cheap neighbor blend along Z slices) for softer volumetric motion.
+- Add “soft transfer” presets: reduce ridge/isoline harshness by default for organic looks; keep sharp modes available.
+- Add subtle motion streaking / afterimage controls (blend previous frame into display texture at low mix).
+- Add organic camera presets: slower orbit damping feel (not physics), smoother zoom easing (optional).
+
+## Escape-time fractals (Mandelbrot family)
+
+Goal: offer selectable mathematical fractal visualization modes alongside the pendulum-driven field encoding.
+
+- Add a `Visual mode` selector: `Physics field` vs `Escape-time fractal`.
+- Implement WGSL escape-time iteration with early bailout and `max iterations` slider:
+  - Mandelbrot: \(z_{n+1} = z_n^2 + c\)
+  - Julia: \(z_{n+1} = z_n^2 + k\) with UI-controlled constant `k`
+  - Stretch goals: Burning Ship, Multibrot (integer power), Tricorn
+- Define consistent complex-plane mapping from `uv` (2D) and from `(x,y)` slices in 3D volume coordinates.
+- Wire coloring: escape time → normalized scalar → existing ramp/hue/iso pipeline.
+
+### Hybrid (optional)
+
+- Map pendulum state channels into fractal parameters (`c`, `k`, plane rotation, palette phase) for physics-parameterized fractals.
